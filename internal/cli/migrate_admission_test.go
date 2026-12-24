@@ -208,7 +208,7 @@ func TestMigrateAdmissionChecksOnlyDiscardedVolumes(t *testing.T) {
 		}
 		h.dst.absent = false
 		h.dst.row = api.HandoffStatus{
-			Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
+			KeyID: h.src.row.KeyID, Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
 			Volumes: []api.HandoffVolumeStatus{
 				{Name: "claimed", Movable: true, Status: "done"},
 				{Name: "relabelled", Movable: true, Status: "done"},

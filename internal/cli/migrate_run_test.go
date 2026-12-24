@@ -56,7 +56,7 @@ func (s *fakeMoveServer) probe(context.Context) (string, setup.TargetCopy, bool)
 	}
 	c := setup.TargetCopy{Hosted: true, OnlyHosted: true, ServiceActive: true, HasState: true}
 	if r := d.row; r.Phase != "" {
-		c.Probe.HasRow = true
+		c.Probe.HasRow, c.Probe.KeyID = true, r.KeyID
 		// The SSH probe carries neither from nor to: kedgr agent handoff-state prints no such member (setup.decodeHandoffState).
 		c.Probe.Handoff = state.Handoff{Phase: state.HandoffPhase(r.Phase), Side: state.HandoffSide(r.Side), Attempt: r.Attempt}
 		for _, v := range r.Volumes {
@@ -684,7 +684,7 @@ func TestMigrateRefusesAnAnswerTheAgentCannotWrite(t *testing.T) {
 				h := newMoveHarness(t)
 				h.src.statusBody = body
 				h.dst.absent = false
-				h.dst.row = api.HandoffStatus{Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
+				h.dst.row = api.HandoffStatus{KeyID: h.src.row.KeyID, Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
 					Volumes: []api.HandoffVolumeStatus{{Name: "shop-dev-data", Movable: true, Status: "done"}}}
 				m := h.newRun(false, dry)
 				if m.run(context.Background()) {
@@ -956,6 +956,33 @@ func TestMigrateFinishesUnsealedArrivalWithSourceGone(t *testing.T) {
 	}
 }
 
+// The new server's stopped copy of an earlier attempt is sealed with the key from before a rotation, which the key step
+// would refuse after the park. The run and the dry run refuse it once the probe has read it: before anything changes on
+// either server, the discard of what that attempt imported and the agent's installation included (#457).
+func TestMigrateRefusesACopyUnderAnotherKeyBeforeAnyChange(t *testing.T) {
+	const want = "the new server holds a stopped copy of an earlier attempt, encrypted with a different key: remove it with kedgr migrate --cleanup first"
+	for _, imported := range []string{"", "done"} {
+		for _, dry := range []bool{false, true} {
+			t.Run(fmt.Sprintf("imported=%q dry=%v", imported, dry), func(t *testing.T) {
+				h := newMoveHarness(t)
+				h.dst.absent = false
+				h.dst.row = api.HandoffStatus{KeyID: "1111111111111111", Phase: "parked", Side: "target", Attempt: otherAttempt,
+					From: h.src.addr(), To: h.dst.addr(), Volumes: []api.HandoffVolumeStatus{{Name: "shop-dev-data", Movable: true, Status: imported}}}
+				m := h.newRun(false, dry)
+				if m.run(context.Background()) {
+					t.Fatalf("the run succeeded: %s", h.stepLine())
+				}
+				if last := h.steps[len(h.steps)-1]; last.Step != "destination" || last.Detail != want || m.stoppedAt != "destination" {
+					t.Fatalf("steps = %+v, stopped at %q", h.steps, m.stoppedAt)
+				}
+				if got := strings.Join(h.srv.calls, ","); got != "probe" || len(posts(h.src))+len(posts(h.dst)) != 0 {
+					t.Fatalf("server calls %s, requests %q %q", got, posts(h.src), posts(h.dst))
+				}
+			})
+		}
+	}
+}
+
 // A new move from a sealed arrival says nothing of the earlier move: the CLI cannot know whether its source was told,
 // and row 0 alone prints that line (#470).
 func TestNewMoveFromSealedArrival(t *testing.T) {
@@ -1157,7 +1184,7 @@ func TestMigrateDiscardsAClaimedCopy(t *testing.T) {
 		t.Run(map[bool]string{false: "new move", true: "parked source"}[parked], func(t *testing.T) {
 			h := newMoveHarness(t)
 			h.dst.absent = false
-			h.dst.row = api.HandoffStatus{Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
+			h.dst.row = api.HandoffStatus{KeyID: h.src.row.KeyID, Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
 				Volumes: []api.HandoffVolumeStatus{{Name: "shop-dev-data", Movable: true, Status: "done"}}}
 			next := "park=changed"
 			if parked {
@@ -1210,7 +1237,7 @@ func TestAbortDiscardsTheTargetCopy(t *testing.T) {
 				h.src.running = map[string]bool{}
 			}
 			h.dst.absent = false
-			h.dst.row = api.HandoffStatus{Phase: tc.phase, Side: "target", Attempt: tc.attempt, From: cmp.Or(tc.from, h.src.addr()), To: h.dst.addr(),
+			h.dst.row = api.HandoffStatus{KeyID: h.src.row.KeyID, Phase: tc.phase, Side: "target", Attempt: tc.attempt, From: cmp.Or(tc.from, h.src.addr()), To: h.dst.addr(),
 				Volumes: []api.HandoffVolumeStatus{{Name: "shop-dev-data", Movable: true, Status: "done"}}}
 			m := h.newRun(true, false)
 			if !m.run(context.Background()) {
@@ -1294,7 +1321,7 @@ func TestForeignVolumeAndTheDiscardedCopy(t *testing.T) {
 				h := newMoveHarness(t)
 				h.src.row.Volumes = append(h.src.row.Volumes, api.HandoffVolumeStatus{Name: "shop-dev-logs", Movable: true})
 				h.dst.absent = false
-				h.dst.row = api.HandoffStatus{Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
+				h.dst.row = api.HandoffStatus{KeyID: h.src.row.KeyID, Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
 					Volumes: []api.HandoffVolumeStatus{{Name: "shop-dev-data", Movable: true, Status: "done"}}}
 				h.srv.held = tc.held
 				m := h.newRun(false, dry)
@@ -1396,7 +1423,7 @@ func TestNoMovableVolumeSkipsTheCheck(t *testing.T) {
 func TestAbortSkipsTheDiscardOfACopyItCannotRead(t *testing.T) {
 	h := newMoveHarness(t)
 	h.dst.absent = false
-	h.dst.row = api.HandoffStatus{Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr()}
+	h.dst.row = api.HandoffStatus{KeyID: h.src.row.KeyID, Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr()}
 	h.dst.drop, h.dst.downAfterDrop = "GET handoff", true
 	m := h.newRun(true, false)
 	if !m.run(context.Background()) {
@@ -1417,7 +1444,7 @@ func TestAbortSkipsTheDiscardOfACopyItCannotRead(t *testing.T) {
 func TestAbortReportsAnUnconfirmedDiscard(t *testing.T) {
 	h := newMoveHarness(t)
 	h.dst.absent = false
-	h.dst.row = api.HandoffStatus{Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
+	h.dst.row = api.HandoffStatus{KeyID: h.src.row.KeyID, Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
 		Volumes: []api.HandoffVolumeStatus{{Name: "shop-dev-data", Movable: true, Status: "done"}}}
 	h.dst.discardAs = 200
 	m := h.newRun(true, false)
@@ -1447,7 +1474,7 @@ func TestAbortRestoringWithoutAnAttemptDiscardsNothing(t *testing.T) {
 	}
 	h.src.running = map[string]bool{}
 	h.dst.absent = false
-	h.dst.row = api.HandoffStatus{Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
+	h.dst.row = api.HandoffStatus{KeyID: h.src.row.KeyID, Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
 		Volumes: []api.HandoffVolumeStatus{{Name: "shop-dev-data", Movable: true, Status: "done"}}}
 	m := h.newRun(true, false)
 	ok := m.run(context.Background())
@@ -1473,7 +1500,7 @@ func TestAbortSkipsTheDiscardOnAPartialSourceAnswer(t *testing.T) {
 	h := newMoveHarness(t)
 	h.src.row.Attempt = moveAttempt
 	h.dst.absent = false
-	h.dst.row = api.HandoffStatus{Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
+	h.dst.row = api.HandoffStatus{KeyID: h.src.row.KeyID, Phase: "parked", Side: "target", Attempt: otherAttempt, From: h.src.addr(), To: h.dst.addr(),
 		Volumes: []api.HandoffVolumeStatus{{Name: "shop-dev-data", Movable: true, Status: "done"}}}
 	m := h.newRun(true, false)
 	if !m.run(context.Background()) {
