@@ -927,8 +927,8 @@ func stoppedFirstRoles(app manifest.App, work []roleWork) []string {
 	return roles
 }
 
-// addStoppedFirst adds to the reason of a failed rollout that each role updated stop-first was down until its previous version
-// came back. work is the roles the rollout reached, so a role it never got to is not named. The reason stays within
+// addStoppedFirst adds to the reason of a failed rollout that each role updated stop-first may have run with fewer replicas
+// until its previous version came back. work is the roles the rollout reached, so a role it never got to is not named. The reason stays within
 // maxReasonBytes; the cause is cut to make room for the clause, not the clause.
 func addStoppedFirst(r reason.Reason, app manifest.App, work []roleWork) reason.Reason {
 	return reason.WithStoppedFirst(r, stoppedFirstRoles(app, work))

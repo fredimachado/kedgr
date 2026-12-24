@@ -1,16 +1,18 @@
 #!/bin/bash
 # 21-stop-first proves the update order of a role that mounts a named volume read-write, on the real Swarm. Such a role is
-# updated stop-first: the old version's container stops before the new one starts, so two versions never write the volume at
-# once. The dry run says so and why, the service's update and rollback configs carry "stop-first", and the containers' times
-# show the handover. A read-only mount keeps the start-first default. `config validate` warns about deploy.order start-first
-# over a read-write volume and still passes, and the setting is sent. A deploy whose health check fails ends rolled back to
-# the previous version, and its reason says the role was down in between.
+# updated stop-first: the old version's container stops before the new one starts, so two versions of its one replica never
+# write the volume at once. The dry run says so and why, the service's update and rollback configs carry "stop-first", and
+# the containers' times show the handover. A read-only mount keeps the start-first default. `config validate` warns about
+# deploy.order start-first over a read-write volume and still passes, and the setting is sent. A deploy whose health check
+# fails ends rolled back to the previous version, and its reason names the update order. Over that deploy each container
+# stops before the next one starts, the restored one included.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
 
 svc="$PROJECT-$ENVN-web-main"
 vol="uploads"
+trap stop_watcher EXIT
 
 # manifest HEALTH MOUNT ORDER: the web app, whose main role mounts MOUNT and runs the health check HEALTH ("true" passes,
 # "false" fails). ORDER, when it is not empty, is written as the app's deploy.order.
@@ -54,6 +56,9 @@ times_of() {
   done
 }
 
+# event_seen ID ACTION: succeeds when the watcher has read that event of the container.
+event_seen() { [ -n "$(event_line "$1" "$2")" ]; }
+
 # not_after A B: true when the time A is not after the time B. Both are RFC 3339 with nanoseconds, as docker prints them.
 not_after() {
   awk -v a="$(date -d "$1" +%s.%N)" -v b="$(date -d "$2" +%s.%N)" 'BEGIN { exit !(a + 0 <= b + 0) }'
@@ -94,17 +99,36 @@ else
   fail "the v1 container stopped before the v2 container started" "v1 finished '$v1_finished', v2 started '$v2_started'"
 fi
 
-# 5. A deploy whose health check fails is rolled back: the previous version runs again, and the reason says the role was
-# down until it came back.
+# 5. A deploy whose health check fails is rolled back after the default 3 failed starts: the previous version runs again,
+# and the reason names the update order.
 manifest false "$vol:/data" "" | write_manifest
+before=$(d ps -q --no-trunc --filter label=com.docker.swarm.service.name="$svc")
+expect_eq "one container runs before the failing deploy" 1 "$(wc -w <<<"$before")"
+watch_containers "$LOG/21-failing.events"
 out=$(adm deploy web --version v1 --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "a deploy whose health check fails exits 1" 1 "$code" "$out"
-expect_contains "the failed deploy says the role was stopped first and down until the previous version came back" "$out" \
-  "role main was stopped first, so it was down until the previous version came back"
+expect_contains "the failed deploy gives up after 3 failed starts" "$out" "gave up after 3 failed starts"
+expect_contains "the failed deploy says that stop-first updates may have reduced capacity" "$out" \
+  "role main used stop-first updates, so capacity may have been reduced"
 spec=$(service_spec "$svc")
 expect_contains "the previous version runs again" "$spec" "$WEB_V2_DIGEST"
 expect_not_contains "the failed version is not left in the service" "$spec" "$WEB_V1_DIGEST"
 expect_eq "one container runs after the rollback" "1" "$(running_count)"
+restored=$(d ps -q --no-trunc --filter label=com.docker.swarm.service.name="$svc")
+if wait_for "events show the start of the restored container" event_seen "$restored" start; then
+  pass "events show the start of the restored container"
+else
+  fail "events show the start of the restored container" "$(cat "$events" "$events.err")"
+fi
+stop_watcher
+# Follows the starts and stops from the old container on, and names each container that started while another one ran.
+order=$(awk -v old="$before" '
+  BEGIN { running = old }
+  $3 == "start" && NF == 3 { starts++; if (running != "") bad = bad " " $1 " started while " running " ran;"; running = $1 }
+  $3 == "die" && NF == 3 { if (running != $1) bad = bad " " $1 " stopped while " running " was the running one;"; else running = "" }
+  END { print (bad == "" ? "one at a time" : bad), (starts >= 4 ? "at least 4 starts" : starts + 0 " starts"), running }' "$events")
+expect_eq "each container stopped before the next one started: the old one, 3 failed ones, the restored one" \
+  "one at a time at least 4 starts $restored" "$order"
 
 # 6. config validate warns about start-first over a read-write volume, and still passes. The setting is accepted and sent.
 manifest true "$vol:/data" start-first | write_manifest

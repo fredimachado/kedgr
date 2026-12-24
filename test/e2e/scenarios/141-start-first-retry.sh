@@ -10,16 +10,9 @@ set -uo pipefail
 . "$RUN/digests.env"
 
 svc="$PROJECT-$ENVN-web-main"
-watcher=
 
 die() { fail "$1" "${2:-}"; finish; }
 
-stop_watcher() {
-  [ -n "$watcher" ] || return 0
-  kill "$watcher" 2>/dev/null
-  wait "$watcher" 2>/dev/null
-  watcher=
-}
 trap stop_watcher EXIT
 
 # manifest ROUND FAILS: each container of a round takes the next free number, a directory in the shared volume. The
@@ -58,46 +51,6 @@ apps:
 YML
 }
 
-# running_containers: "ID SLOT HEALTH STARTED" of each running container of the service, or a failure.
-running_containers() {
-  local ids
-  ids=$(d ps -q --no-trunc --filter "label=com.docker.swarm.service.name=$svc") || return 1
-  [ -n "$ids" ] || return 0
-  # shellcheck disable=SC2086
-  d inspect --format '{{.Id}} {{index .Config.Labels "com.docker.swarm.task.name"}} {{.State.Health.Status}} {{.State.StartedAt}}' $ids |
-    awk '{ n = split($2, name, "."); print $1, name[n - 1], $3, $4 }' | sort
-}
-
-# only_healthy_running: succeeds when exactly 3 containers run and all are healthy.
-only_healthy_running() {
-  local list
-  list=$(running_containers) || return 1
-  [ "$(awk '$3 == "healthy" { n++ } END { print NR, n + 0 }' <<<"$list")" = "3 3" ]
-}
-
-# watch_containers: streams "ID TASK ACTION" of the service's containers to a file, from before the next deploy. It runs
-# docker without d, whose subshell would be the process that stop_watcher kills.
-watch_containers() {
-  local since
-  since=$(date -u +'%Y-%m-%dT%H:%M:%S.%NZ')
-  events="$LOG/141-partA.events"
-  DOCKER_CONFIG=$E2E_ROOT/docker-config "$DOCKER_BIN" --host "unix://$SOCK" events --since "$since" --filter type=container --filter "label=com.docker.swarm.service.name=$svc" \
-    --format '{{.Actor.ID}} {{index .Actor.Attributes "com.docker.swarm.task.name"}} {{.Action}}' >"$events" 2>"$events.err" </dev/null &
-  watcher=$!
-}
-
-# event_line ID ACTION: the number of the first line with that action of the container, or nothing.
-event_line() { awk -v id="$1" -v action="$2" '$1 == id { line = $0; sub(/^[^ ]+ [^ ]+ /, "", line); if (line == action && !found) found = NR } END { if (found) print found }' "$events"; }
-
-# all_died IDS: succeeds when the watcher has read the die event of each container.
-all_died() {
-  local id
-  for id in $1; do [ -n "$(event_line "$id" die)" ] || return 1; done
-}
-
-# started_containers: "ID SLOT" of each container of the service that started since the watcher began, in order.
-started_containers() { awk '$3 == "start" && NF == 3 { n = split($2, name, "."); print $1, name[n - 1] }' "$events"; }
-
 manifest first none | write_manifest
 out=$(adm deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
 printf '%s\n' "$out" >"$LOG/141-first.out"
@@ -110,7 +63,7 @@ old_ids=$(awk '{ print $1 }' <<<"$old")
 
 # Part A: the first new container never becomes healthy, every later one does.
 manifest second 1 | write_manifest
-watch_containers
+watch_containers "$LOG/141-partA.events"
 out=$(adm deploy web --version "$WEB_V2_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
 printf '%s\n' "$out" >"$LOG/141-partA.out"
 expect_code "part A: release with one failed start exits 0" 0 "$code" "$out"

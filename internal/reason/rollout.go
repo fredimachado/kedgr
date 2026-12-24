@@ -7,7 +7,7 @@ import (
 	"kedgr/internal/manifest"
 )
 
-const stoppedFirstSuffix = " was stopped first, so it was down until the previous version came back"
+const stoppedFirstSuffix = " used stop-first updates, so capacity may have been reduced"
 
 func RolloutGaveUp(role string, limit int) Reason {
 	if !validIdentifier(role) || limit < 1 || limit > manifest.MaxStartAttempts {
@@ -53,7 +53,7 @@ func RolloutReadinessNoHTTP(role string, port int) Reason {
 	}
 }
 
-// WithStoppedFirst appends the stop-first downtime note for each distinct valid role in roles,
+// WithStoppedFirst appends the stop-first capacity note for each distinct valid role in roles,
 // cutting cause before the note so the returned explanation never exceeds MaxExplanationBytes.
 func WithStoppedFirst(cause Reason, roles []string) Reason {
 	var clauses []string

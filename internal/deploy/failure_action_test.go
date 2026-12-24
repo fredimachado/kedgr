@@ -18,11 +18,11 @@ import (
 	"kedgr/internal/state"
 )
 
-// rollingSwarm replaces the tasks of its service as Swarm's updater does, one slot after another and start-first. A failed
+// rollingSwarm replaces the tasks of its service as Swarm's updater does, one slot after another in the spec's order. A failed
 // start ends the update as paused, unless the spec Swarm received says "continue": then the slot gets another task and the
 // update goes on (https://github.com/moby/swarmkit/blob/v2.1.1/manager/orchestrator/update/updater.go#L203-L250). The slot
-// of a paused update gets another task too, 5 s after each failure, and its old task keeps running. Any update of the
-// service then ends that pause, and stops the old task whether or not the new one is healthy. All of this was measured on
+// of a paused update gets another task too, 5 s after each failure, and start-first its old task keeps running. Any update of
+// the service then ends that pause, and stops the old task whether or not the new one is healthy. All of this was measured on
 // Docker Engine 29.7.2. Its times need a synctest bubble.
 type rollingSwarm struct {
 	*diagFake
@@ -42,11 +42,13 @@ type rollingSwarm struct {
 	retrySlot      uint64
 	retryAt        time.Time
 	stoppedTooSoon bool // an old task was stopped while its replacement was not healthy
+	overlapped     bool // a task started in a slot where another one ran
 }
 
 func (f *rollingSwarm) startLocked(slot uint64, spec json.RawMessage, stateName string) {
 	_, tpl, labels, image := specReplicasAndTemplate(spec)
 	f.started++
+	f.overlapped = f.overlapped || slices.ContainsFunc(f.tasks, func(task engine.ServiceTask) bool { return task.Slot == slot && !taskEnded(task.State) })
 	task := engine.ServiceTask{ID: fmt.Sprintf("task-%d", f.started), ServiceID: "id", ContainerID: fmt.Sprintf("c-%d", f.started), Slot: slot, DesiredState: "running", State: stateName, Image: image, Spec: tpl, Labels: labels}
 	if stateName == "failed" {
 		task.DesiredState, task.ExitCode, task.Err = "shutdown", exitCode(1), "task: non-zero exit (1)"
@@ -79,6 +81,9 @@ func (f *rollingSwarm) rollLocked(spec json.RawMessage, failing uint64) string {
 			continue
 		}
 		status = "completed"
+		if len(current) == 0 && specUpdateOrder(spec) == manifest.StopFirst {
+			stopTasks(old)
+		}
 		if len(current) == 0 && slot == failing {
 			f.startLocked(slot, spec, "failed")
 			_, old = f.slotLocked(slot, tpl)
@@ -207,6 +212,14 @@ func specFailureAction(spec json.RawMessage) string {
 	}
 	_ = json.Unmarshal(spec, &v)
 	return v.UpdateConfig.FailureAction
+}
+
+func specUpdateOrder(spec json.RawMessage) string {
+	var v struct {
+		UpdateConfig struct{ Order string }
+	}
+	_ = json.Unmarshal(spec, &v)
+	return v.UpdateConfig.Order
 }
 
 func TestFirstScaleOfAPausingAdoptedServiceFinishesAfterAFailedStart(t *testing.T) {
