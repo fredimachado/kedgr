@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"kedgr/internal/api"
@@ -146,6 +147,8 @@ func (rt *routeRuntime) changeCloudflareSecret(call routeCall, wire api.SecretRe
 		rt.handleCloudflareFinishRetirement(call, sa, req, cred, deps, requiredZones, exists)
 	case "detach":
 		rt.handleCloudflareDetach(call, sa, req, cred, deps, requiredZones, exists)
+	case "replace_manual":
+		rt.handleCloudflareManualReplacement(call, sa, req, cred, deps, requiredZones, ingress, existingSecret, exists)
 	default:
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid request")
 	}
@@ -185,7 +188,7 @@ func validateCloudflareSecretRequest(call routeCall, wire api.SecretRequest, del
 		}
 		out.secretName = call.rest[1]
 	} else {
-		if wire.Name == nil || (cf.Action != "install" && cf.Action != "finish_retirement") {
+		if wire.Name == nil || (cf.Action != "install" && cf.Action != "finish_retirement" && cf.Action != "replace_manual") {
 			return validatedCloudflareRequest{}, errors.New("invalid secret change action")
 		}
 		out.secretName = *wire.Name
@@ -234,6 +237,15 @@ func validateCloudflareSecretRequest(call routeCall, wire api.SecretRequest, del
 		if !validCloudflareID(cf.AttemptID) {
 			return validatedCloudflareRequest{}, errors.New("invalid attempt ID")
 		}
+		out.attemptID = cf.AttemptID
+	case "replace_manual":
+		if out.expectedRevision <= 0 || wire.Value == nil || cf.RetireID != "" || cf.MarkRetired || cf.Candidate != nil || out.secretName == manifest.TunnelTokenSecret {
+			return validatedCloudflareRequest{}, errors.New("invalid replace_manual fields")
+		}
+		if !validCloudflareID(cf.AttemptID) {
+			return validatedCloudflareRequest{}, errors.New("invalid attempt ID")
+		}
+		out.value = *wire.Value
 		out.attemptID = cf.AttemptID
 	default:
 		return validatedCloudflareRequest{}, errors.New("unknown action")
@@ -545,6 +557,151 @@ func (rt *routeRuntime) handleCloudflareDetach(
 	})
 }
 
+// CheckManualCloudflareToken refuses a supplied token that cannot be sent as a
+// bearer token, or that repeats what a plan, an audit entry or a status shows
+// of the replacement. Its errors are fixed texts that never hold the value.
+func CheckManualCloudflareToken(value, secretName, attemptID string, current api.CloudflareTokenMetadata, requiredZones []string) error {
+	if value == "" || len(value) > api.MaxSecretValue || !utf8.ValidString(value) ||
+		strings.ContainsFunc(value, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return errors.New("the supplied Cloudflare token must be one line without spaces or control characters")
+	}
+	if cloudflareInstallOverlapsSecret(value, secretName, attemptID, current) ||
+		slices.ContainsFunc(requiredZones, func(z string) bool { return strings.Contains(z, value) || strings.Contains(value, z) }) {
+		return errors.New("the supplied value repeats an ID or name Kedgr shows for this credential: supply the token itself")
+	}
+	return nil
+}
+
+func (rt *routeRuntime) handleCloudflareManualReplacement(
+	call routeCall,
+	sa state.Actor,
+	req validatedCloudflareRequest,
+	cred state.CloudflareCredential,
+	deps, requiredZones []string,
+	ingress *state.IngressState,
+	existingSecret state.SecretInfo,
+	exists bool,
+) {
+	w, ctx, d := call.w, call.r.Context(), rt.d
+	if msg := checkManualReplacementPreconditions(req, cred, ingress, existingSecret, exists); msg != "" {
+		writeError(w, http.StatusConflict, "conflict", msg)
+		return
+	}
+	if err := CheckManualCloudflareToken(req.value, req.secretName, req.attemptID, *tokenMetadataFromState(cred.Current), requiredZones); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	if req.dryRun {
+		json.NewEncoder(w).Encode(manualCloudflarePlan(call.row.kind, req, cred, deps, requiredZones)) //nolint:errcheck // This final HTTP response has no remaining error-reporting channel.
+		return
+	}
+
+	cfClient, err := rt.cloudflareClient(req.value)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "cloudflare_unavailable", "Cloudflare API URL is invalid")
+		return
+	}
+	tunnelName := ""
+	if ingress != nil {
+		tunnelName = ingress.TunnelName
+	}
+	reads := cloudflare.CredentialReads{
+		AccountID: cred.Current.AccountID,
+		ZoneIDs:   requiredZones,
+		Access:    slices.Contains(deps, "access"),
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, cloudflareCheckTimeout)
+	err = cfClient.CheckManualCredential(checkCtx, reads, tunnelName, cred.Current.ID)
+	cancel()
+	if err != nil {
+		writeCloudflarePrecheckError(w, err)
+		return
+	}
+
+	if err := d.Store.ReplaceCloudflareCredentialWithManual(ctx, sa, state.CloudflareManualChange{
+		SecretName:       req.secretName,
+		ExpectedRevision: req.expectedRevision,
+		AttemptID:        req.attemptID,
+		Reads:            reads,
+	}, []byte(req.value)); err != nil {
+		if errors.Is(err, cloudflare.ErrRetiringToken) {
+			writeCloudflarePrecheckError(w, err)
+			return
+		}
+		operationError(w, err)
+		return
+	}
+
+	info, stored, readErr := d.Store.CloudflareSecret(ctx, req.secretName)
+	defer clear(stored)
+	committed, metaErr := d.Store.CloudflareCredential(ctx)
+	if readErr != nil || metaErr != nil || info.Registry != "" ||
+		subtle.ConstantTimeCompare(stored, []byte(req.value)) != 1 ||
+		committed.Revision != req.expectedRevision+1 || committed.AttemptID != req.attemptID ||
+		committed.SecretName != req.secretName || committed.Current != nil ||
+		committed.Previous == nil || committed.Previous.ID != cred.Current.ID {
+		writeCloudflareReadbackError(w)
+		return
+	}
+	json.NewEncoder(w).Encode(api.SecretSetResult{ //nolint:errcheck // This final HTTP response has no remaining error-reporting channel.
+		OK: true,
+		Cloudflare: &api.CloudflareReceipt{
+			Revision:  committed.Revision,
+			AttemptID: committed.AttemptID,
+			TokenID:   committed.Previous.ID,
+		},
+	})
+}
+
+func manualCloudflarePlan(kind string, req validatedCloudflareRequest, cred state.CloudflareCredential, deps, requiredZones []string) api.SecretPlan {
+	return api.SecretPlan{
+		Action: kind,
+		Exists: true,
+		Name:   req.secretName,
+		Cloudflare: &api.CloudflareSecretPlan{
+			Action:           req.action,
+			ExpectedRevision: req.expectedRevision,
+			AccountID:        cred.Current.AccountID,
+			AttemptID:        req.attemptID,
+			Current:          tokenMetadataFromState(cred.Current),
+			Dependencies:     deps,
+			RequiredZoneIDs:  requiredZones,
+		},
+	}
+}
+
+// checkManualReplacementPreconditions says which condition refuses the
+// replacement. The store refuses the same conditions in its transaction, but
+// its conflict reaches the operator without the reason.
+func checkManualReplacementPreconditions(
+	req validatedCloudflareRequest,
+	cred state.CloudflareCredential,
+	ingress *state.IngressState,
+	existingSecret state.SecretInfo,
+	exists bool,
+) string {
+	switch {
+	case cred.Current == nil && cred.Previous == nil:
+		return "no active managed Cloudflare credential"
+	case cred.Revision != req.expectedRevision:
+		return "stale Cloudflare credential revision"
+	case cred.Previous != nil:
+		return "previous Cloudflare credential retirement is pending"
+	case cred.SecretName != req.secretName:
+		return "Cloudflare credential secret name mismatch"
+	case !exists:
+		return "the managed Cloudflare credential has no stored value"
+	case existingSecret.Registry != "":
+		return "secret is a registry password"
+	case ingress != nil && ingress.AccountID != cred.Current.AccountID:
+		return "applied ingress uses a different Cloudflare account"
+	case ingress != nil && ingress.APITokenSecret != req.secretName:
+		return "applied ingress uses a different Cloudflare secret name"
+	}
+	return ""
+}
+
 const cloudflareAccessInstallRefusal = "candidate lacks the Cloudflare Access permissions required by outstanding Access state; run kedgr cloudflare connect at an interactive terminal"
 
 func cloudflareAccessInstallRefusalMessage(cred state.CloudflareCredential, accessSummary string) string {
@@ -696,6 +853,8 @@ func checkStateForCloudflareError(err error) string {
 
 func writeCloudflarePrecheckError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, cloudflare.ErrRetiringToken):
+		writeError(w, http.StatusBadRequest, "cloudflare_token_retiring", "the supplied Cloudflare token is the managed token that would be retired: create a separate token and supply that one")
 	case errors.Is(err, cloudflare.ErrAuthRejected):
 		writeError(w, http.StatusBadRequest, "cloudflare_token_rejected", "candidate Cloudflare token was rejected or is inactive")
 	case errors.Is(err, cloudflare.ErrPermissionRefused):
@@ -1100,6 +1259,12 @@ func redactCloudflareSecretPlan(kind string, plan []byte, redact func(string) st
 	case "detach":
 		if kind != "secret delete" || cf.ExpectedRevision <= 0 || cf.Current == nil || cf.Candidate != nil || cf.RetireID != "" || cf.MarkRetired != nil {
 			return nil, errors.New("invalid cloudflare detach plan")
+		}
+	case "replace_manual":
+		if kind != "secret set" || !p.Exists || cf.ExpectedRevision <= 0 || cf.Current == nil || cf.AccountID != cf.Current.AccountID ||
+			!validCloudflareID(cf.AttemptID) || cf.Previous != nil || cf.Candidate != nil || cf.PolicyDiff != nil || cf.ExpiresAt != nil ||
+			cf.RetireID != "" || cf.MarkRetired != nil {
+			return nil, errors.New("invalid cloudflare manual replacement plan")
 		}
 	default:
 		return nil, errors.New("invalid cloudflare plan action")

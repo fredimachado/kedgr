@@ -516,6 +516,7 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 	secrets := []string{target.agent.Token, f.confirm}
 
 	var retireAttempt *cloudflareAttempt
+	finishedRetirement := false
 	for i := range attempts {
 		a := attempts[i]
 		switch a.Phase {
@@ -610,6 +611,7 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 		case cloudflareAttemptPhaseDetached, cloudflareAttemptPhaseRetired, cloudflareAttemptPhaseRetireHeld:
 			if freshStatus.Previous == nil && freshStatus.Current == nil {
 				removeCloudflareAttempt(attemptDir, a.ID) //nolint:errcheck // Authoritative status confirms disconnect completed.
+				finishedRetirement = true
 				continue
 			}
 			if freshStatus.Previous != nil {
@@ -634,9 +636,13 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 		return retireCloudflareTokenForCmd(ctx, target, freshStatus, retireAttempt, f, out, "disconnect")
 	}
 	if freshStatus.Mode == "manual" {
+		action := "disconnect"
+		if finishedRetirement {
+			action = "retire"
+		}
 		return plan, cloudflareOutcome{
 			State:  "manual",
-			Action: "disconnect",
+			Action: action,
 		}, nil
 	}
 	if freshStatus.Mode == "missing" {
@@ -859,8 +865,13 @@ func writeCloudflareDisconnectOutcomeText(out io.Writer, plan cloudflarePlan, ou
 	case "retired":
 		fmt.Fprintf(out, "Cleared detached Cloudflare credential retirement record for %s.\n", targetRef)
 	case "manual":
+		if outcome.Action == "retire" {
+			fmt.Fprintf(out, "The previous managed Cloudflare token of %s was retired.\n", targetRef)
+			fmt.Fprintf(out, "The manual token in %s stays in use.\n", terminalSafe(plan.SecretName))
+			return
+		}
 		fmt.Fprintf(out, "No managed Cloudflare credential is attached to %s (environment uses a manual token).\n", targetRef)
-		fmt.Fprintln(out, "External secret and Cloudflare provider token were left unchanged.")
+		fmt.Fprintln(out, "The manual token and the secret that holds it were left unchanged.")
 	case "held":
 		fmt.Fprintf(out, "Cloudflare disconnect action %s held for approval: %s\n", outcome.Action, outcome.ApprovalID)
 		if outcome.Recovery != "" {

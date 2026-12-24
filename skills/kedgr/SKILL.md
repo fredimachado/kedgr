@@ -151,11 +151,13 @@ conversation.
   `kedgr destroy --tunnel`: delete the tunnel in Cloudflare, rerun
   `kedgr destroy --tunnel` while the credential is available to clear the kept
   record, then run `kedgr cloudflare disconnect`. Managed secrets cannot be
-  overwritten in place with `kedgr secret set`; switching to a manual token
-  requires noting the account ID (`kedgr cloudflare status` prints it), removing
-  ingress, running `kedgr cloudflare disconnect`, setting
-  `ingress.cloudflare.account_id` in the manifest, setting the manual secret, and
-  reapplying ingress. Removal and disconnect clear the recorded account.
+  overwritten with `kedgr secret set`. To switch to a token the operator made,
+  use `kedgr cloudflare use-manual --context PROJECT/ENV`: ingress stays up, and
+  the operator enters the token at a hidden prompt or pipes it with
+  `--confirm PROJECT/ENV`. The agent checks only what the token can read. Finish
+  with `kedgr cloudflare disconnect --context PROJECT/ENV --resume`, which
+  deletes the previous managed token. With an agent-marked admin token this
+  costs 2 approvals (`replace_manual`, `finish_retirement`).
 
 **Look before you change.** When the command supports `--dry-run`, run it
 first, read the plan, and show the person what it will do. A dry run changes
@@ -506,9 +508,8 @@ person's secret source pipe a one-line token into the command, or use
 `--confirm <project>/<env>` matching that preview's exact target.
 One trailing LF or CRLF is accepted; multiline input is refused. Do not collect
 the value in chat. A managed credential needs `kedgr cloudflare rotate` to replace
-it. To switch to manual entry, remove its ingress dependencies, disconnect it
-with `kedgr cloudflare disconnect`, then set the secret. Disconnect refuses
-while ingress still depends on it. Follow the linked managed-to-manual limitation.
+it, or `kedgr cloudflare use-manual` to switch to a token the operator supplies
+while ingress stays up.
 
 What a first run leaves behind, and what you do about each:
 

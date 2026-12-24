@@ -21,7 +21,7 @@ type CloudflareTokenMetadata struct {
 }
 
 // CloudflareSecretChange is the managed Cloudflare lifecycle change carried on
-// POST secrets (install, finish_retirement) or DELETE secrets/{name} (detach).
+// POST secrets (install, finish_retirement, replace_manual) or DELETE secrets/{name} (detach).
 // ExpectedRevision uses a pointer because omission differs from revision 0.
 type CloudflareSecretChange struct {
 	Action           string                   `json:"action"`

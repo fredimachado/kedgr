@@ -280,7 +280,7 @@ func TestCloudflareUsesSharedContextSelection(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(filepath.Dir(cfgA), "config.links.json"), []byte("not-json"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, cmd := range []string{"cloudflare status", "cloudflare rotate", "cloudflare disconnect"} {
+	for _, cmd := range []string{"cloudflare status", "cloudflare rotate", "cloudflare disconnect", "cloudflare use-manual"} {
 		got, err := resolveSelection(cmd, selectionInput{
 			contexts: []string{"shop/prod"},
 			config:   cfgA,

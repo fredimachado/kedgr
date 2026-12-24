@@ -139,7 +139,7 @@ func TestCloudflareNamedSecretInputCompatibility(t *testing.T) {
 				for _, hint := range []string{
 					"secret is a managed Cloudflare credential",
 					"If this is a managed Cloudflare credential, use kedgr cloudflare rotate to replace it.",
-					"To manage it by hand instead, first remove its ingress dependencies, then use kedgr cloudflare disconnect (it refuses while ingress still depends on it), and then set the secret.",
+					"To use a token of your own instead, use kedgr cloudflare use-manual: ingress stays up.",
 				} {
 					if !strings.Contains(text, hint) {
 						t.Fatalf("managed-name guidance lost %q: %s", hint, text)

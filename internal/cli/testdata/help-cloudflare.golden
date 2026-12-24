@@ -62,6 +62,16 @@ Flags:
   --json           Print output as JSON
   --project VALUE  Select the project
   -h, --help       Show this help
+usage: kedgr cloudflare use-manual --context PROJECT/ENV [--config FILE] [--confirm PROJECT/ENV] [--json]
+       kedgr cloudflare use-manual [-e ENV] [--project PROJECT] [--config FILE] [--confirm PROJECT/ENV] [--json]
+Flags:
+  --config VALUE   Use this CLI configuration file
+  --confirm VALUE  Confirm the target as PROJECT/ENVIRONMENT
+  --context VALUE  Select a configured project and environment as PROJECT/ENV
+  -e VALUE         Select the environment (defaults to KEDGR_ENV)
+  --json           Print output as JSON
+  --project VALUE  Select the project
+  -h, --help       Show this help
 usage: kedgr cloudflare zones [--account-id ID] [--json]
 Flags:
   --account-id VALUE  List zones in this accessible Cloudflare account
