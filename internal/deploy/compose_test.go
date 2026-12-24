@@ -639,12 +639,23 @@ func TestComposeAdoptionRefusesDifferences(t *testing.T) {
 	c, s := composeController(t, runner, stale)
 	req := composeReq("adopt-diff", composeFileOne, composeApp(true))
 	req.Adopt = true
+	const refusal = "adoption would change service database; align the manifest first"
+	dry := req
+	dry.DryRun, dry.RequestID = true, "preview"
+	plan, err := c.Plan(context.Background(), Actor{ID: "admin", Admin: true}, dry)
+	if err != nil || plan.Compose == nil || strings.Join(plan.Compose.Blockers, "\n") != refusal ||
+		!slices.Contains(plan.Compose.Services, api.ComposeService{Name: "database", Action: "recreate"}) {
+		t.Fatalf("dry run %+v: %v", plan.Compose, err)
+	}
+	if _, err := c.Store.OperationForRequest(context.Background(), "preview"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("dry run recorded an operation: %v", err)
+	}
 	op, _, err := admit(t, c, context.Background(), Actor{ID: "admin", Admin: true}, req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := waitOperation(t, c, op.ID)
-	if got.State != "failed" || got.Err != "adoption would change service database; align the manifest first" {
+	if got.State != "failed" || got.Err != refusal {
 		t.Fatalf("operation %s %q", got.State, got.Err)
 	}
 	if runner.upRuns() != 0 {
@@ -652,6 +663,68 @@ func TestComposeAdoptionRefusesDifferences(t *testing.T) {
 	}
 	if _, err := s.Applied(context.Background(), "db"); err == nil {
 		t.Fatal("refused adoption recorded a release")
+	}
+}
+
+// The dry run of an adopting rollback reports what the rollback then does: it records the stored release without up, or
+// refuses because the stored file would change what runs.
+func TestComposeAdoptingRollbackDryRunAgreesWithTheRollback(t *testing.T) {
+	for _, tc := range []struct{ name, running, refusal string }{
+		{"matching", "hash-0000000000000001", ""},
+		{"differing", "hash-old-000000000000", "adoption would change service database; align the manifest first"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			docker := newComposeDocker(keptComposeContainer("c1", "database", "hash-0000000000000001"))
+			runner := &fakeCompose{config: configOne, hashes: hashOne}
+			c, s := composeController(t, runner, docker)
+			ctx := t.Context()
+			admin := Actor{ID: "admin", Admin: true}
+			run := func(req Request) state.Operation {
+				t.Helper()
+				op, _, err := admit(t, c, ctx, admin, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return waitOperation(t, c, op.ID)
+			}
+			var target int64
+			for _, release := range []struct{ id, file string }{{"first", composeFileOne}, {"second", composeFileTwo}} {
+				req := composeReq(release.id, release.file, composeApp(true))
+				req.Adopt = true
+				if got := run(req); got.State != "succeeded" {
+					t.Fatalf("%s: %s %s", release.id, got.State, got.Err)
+				}
+				if release.id == "first" {
+					target = appliedID(t, s)
+				}
+			}
+			docker.containers[0].ConfigHash = tc.running
+
+			req := Request{DeployRequest: api.DeployRequest{App: "db", Kind: "rollback", Adopt: true, DryRun: true, RequestID: "preview"}}
+			plan, err := c.Plan(ctx, admin, req)
+			if err != nil || plan.RollbackRelease != target || plan.Compose == nil || strings.Join(plan.Compose.Blockers, "\n") != tc.refusal {
+				t.Fatalf("dry run %+v: %v, want blockers %q", plan.Compose, err, tc.refusal)
+			}
+			if _, err := s.OperationForRequest(ctx, "preview"); !errors.Is(err, sql.ErrNoRows) {
+				t.Fatalf("dry run recorded an operation: %v", err)
+			}
+
+			req.DryRun, req.RequestID = false, "back"
+			got := run(req)
+			wantState, wantFile := "succeeded", composeFileOne
+			if tc.refusal != "" {
+				wantState, wantFile = "failed", composeFileTwo
+			}
+			if got.State != wantState || got.Err != tc.refusal {
+				t.Fatalf("rollback %s: %q, want %s %q", got.State, got.Err, wantState, tc.refusal)
+			}
+			if rel, err := s.Applied(ctx, "db"); err != nil || rel.Digest != digestOf(wantFile) {
+				t.Fatalf("applied %+v: %v", rel, err)
+			}
+			if runner.upRuns() != 0 {
+				t.Fatal("adoption ran up")
+			}
+		})
 	}
 }
 

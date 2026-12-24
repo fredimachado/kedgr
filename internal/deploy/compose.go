@@ -1129,6 +1129,10 @@ func (c *Controller) planCompose(ctx context.Context, actor Actor, req Request) 
 		return Plan{}, err
 	}
 	plan := Plan{App: req.App, Roles: []string{}, Compose: &checked.Plan}
+	// runCompose refuses an adoption that would change what runs.
+	if req.Adopt && !checked.Difference.IsZero() {
+		plan.Compose.Blockers = append(plan.Compose.Blockers, checked.Difference.Text())
+	}
 	if req.DryRun {
 		wants, err := c.plannedComposeWants(ctx, req, checked)
 		if err != nil {

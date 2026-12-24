@@ -146,6 +146,13 @@ func TestRetiredTargetsUseTheSameRefusal(t *testing.T) {
 	}
 	_, err = c.Plan(ctx, actor, req)
 	assertRetired("implicit rollback", err)
+	adopting := req
+	adopting.Adopt, adopting.DryRun, adopting.RequestID = true, true, "preview"
+	_, err = c.Plan(ctx, actor, adopting)
+	assertRetired("adopting rollback", err)
+	if _, err := s.OperationForRequest(ctx, "preview"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("dry run recorded an operation: %v", err)
+	}
 	_, err = c.DiffReleases(ctx, "api", retired, 0)
 	assertRetired("diff of retired release", err)
 	_, err = c.DiffReleases(ctx, "api", current, retired)

@@ -157,11 +157,72 @@ func TestSchemaRevertPlansImageRollbackFirst(t *testing.T) {
 		t.Fatalf("plan %+v: %v", sr, err)
 	}
 	plan, err := c.Plan(ctx, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "app", RevertSchema: true}})
-	if err != nil || plan.Image != oldImage || plan.SchemaRevert == nil || plan.SchemaRevert.Target != "v1" || plan.SchemaRevert.SourceImage != newImage || plan.SchemaRevert.RollbackRelease != sr.Image.ID {
+	if err != nil || plan.Image != oldImage || plan.SchemaRevert == nil || plan.SchemaRevert.Target != "v1" || plan.SchemaRevert.SourceImage != newImage || plan.SchemaRevert.RollbackRelease != sr.Image.ID || plan.RollbackRelease != 0 {
 		t.Fatalf("dry run %+v: %v", plan, err)
+	}
+	// The image rollback of a revert adopts when asked, so its plan makes the adoption's checks of the stored release.
+	_, err = c.Plan(ctx, Actor{ID: "admin", Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "app", RevertSchema: true, Adopt: true, DryRun: true, RequestID: "preview"}})
+	if !errors.Is(err, errAdoptServiceName) {
+		t.Fatalf("adopting dry run: %v, want %q", err, errAdoptServiceName)
+	}
+	if _, err := s.OperationForRequest(ctx, "preview"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("dry run recorded an operation: %v", err)
 	}
 	if len(f.calls) != 0 || f.spec != nil {
 		t.Fatalf("dry run changed state: %v", f.calls)
+	}
+}
+
+// An adoption's own plan accepts a bound service that was recreated under its name; the revert does not.
+func TestAdoptingSchemaRevertRefusesRecreatedBoundService(t *testing.T) {
+	s := openStore(t)
+	ctx := t.Context()
+	admin := Actor{ID: "admin", Admin: true}
+	m := revertManifest()
+	app := m.Apps["app"]
+	role := app.Roles["web"]
+	role.Service = "existing"
+	app.Roles["web"] = role
+	m.Apps["app"] = app
+	raw, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := func(image string) *state.Release {
+		return &state.Release{App: "app", Digest: image, Manifest: raw, Bindings: []state.Binding{{App: "app", Role: "web", Name: "existing", ServiceID: "replaced"}}}
+	}
+	seedDeploy(t, s, "old", "", state.Outcome{State: "succeeded", Release: release(oldImage)})
+	seedDeploy(t, s, "new", newImage, state.Outcome{State: "succeeded", SchemaBefore: "v1", SchemaAfter: "v2", Release: release(newImage)})
+	live, err := json.Marshal(map[string]any{
+		"Name": "existing",
+		"Mode": map[string]any{"Replicated": map[string]any{"Replicas": 1}},
+		"TaskTemplate": map[string]any{
+			"ContainerSpec": map[string]any{"Image": oldImage, "Healthcheck": map[string]any{"Test": []any{"CMD", "true"}}},
+			"Networks":      []any{map[string]any{"Target": "net"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newRevertFake(s, "", nil)
+	f.spec = live
+	c := &Controller{Engine: f, Hosts: hostOf(f), Store: s, Environment: "test"}
+	req := Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "app", RevertSchema: true, Adopt: true, DryRun: true, RequestID: "preview"}}
+	if plan, err := c.Plan(ctx, admin, req); !errors.Is(err, errBoundService) {
+		t.Errorf("dry run %+v: %v, want %q", plan, err, errBoundService)
+	}
+	if _, err := s.OperationForRequest(ctx, "preview"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("dry run recorded an operation: %v", err)
+	}
+	req.DryRun, req.RequestID = false, "revert"
+	op := admitRevert(t, s)
+	c.execute(ctx, op, admin, req)
+	got, err := s.Operation(ctx, op.ID)
+	if err != nil || got.State != "failed" || got.Err != errBoundService.Text() {
+		t.Fatalf("operation %s %q, error %v, want failed %q", got.State, got.Err, err, errBoundService.Text())
+	}
+	if len(f.calls) != 0 || string(f.spec) != string(live) {
+		t.Fatalf("refused revert changed state: %v", f.calls)
 	}
 }
 

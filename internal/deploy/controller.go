@@ -431,10 +431,27 @@ func (c *Controller) plan(ctx context.Context, actor Actor, req Request) (result
 	if req.Kind == "ingress" {
 		return c.planIngress(ctx, actor, req)
 	}
-	if req.Adopt {
-		if !actor.Admin {
-			return Plan{}, errors.New("adoption requires administrator access")
+	if req.Adopt && !actor.Admin {
+		return Plan{}, errors.New("adoption requires administrator access")
+	}
+	// A rollback adopts the release it returns to, so that release is resolved first, as the operation does.
+	if req.Kind == "rollback" && req.RevertSchema {
+		return c.planSchemaRevert(ctx, actor, req)
+	}
+	if req.Kind == "rollback" {
+		resolved, err := c.rollbackRequest(ctx, req)
+		if err != nil {
+			return Plan{}, err
 		}
+		resolved.Kind = "deploy"
+		p, err := c.plan(ctx, actor, resolved)
+		if err != nil {
+			return Plan{}, err
+		}
+		p.RollbackRelease = resolved.TargetRelease
+		return p, nil
+	}
+	if req.Adopt {
 		if composeRequest(req) {
 			return c.planCompose(ctx, actor, req)
 		}
@@ -449,17 +466,6 @@ func (c *Controller) plan(ctx context.Context, actor Actor, req Request) (result
 			}
 		}
 		return plan, nil
-	}
-	if req.Kind == "rollback" && req.RevertSchema {
-		return c.planSchemaRevert(ctx, actor, req)
-	}
-	if req.Kind == "rollback" {
-		resolved, err := c.rollbackRequest(ctx, req)
-		if err != nil {
-			return Plan{}, err
-		}
-		resolved.Kind = "deploy"
-		return c.plan(ctx, actor, resolved)
 	}
 	if req.Kind != "" && req.Kind != "deploy" && req.Kind != "rollback" {
 		return c.planOperation(ctx, actor, req)
@@ -943,6 +949,7 @@ func (c *Controller) rollbackRequest(ctx context.Context, req Request) (Request,
 	}
 	m.Connector = req.App == manifest.ConnectorAppName
 	req.Manifest = m
+	req.TargetRelease = chosen.ID
 	req.Version = chosen.Digest
 	req.recordTag = chosen.Tag
 	req.Commit = chosen.Commit
@@ -1226,9 +1233,6 @@ func (c *Controller) planSchemaRevert(ctx context.Context, actor Actor, req Requ
 	if err != nil {
 		return Plan{}, err
 	}
-	if err = c.checkCommandPlacement(ctx, sr.Prepared.Request.Manifest, sr.Prepared.Request.App); err != nil {
-		return Plan{}, err
-	}
 	plan := Plan{App: req.App, Image: sr.Prepared.Image, Roles: []string{}}
 	summary := SchemaRevertSummary{SourceOperation: sr.Source.ID, SourceImage: sr.Prepared.Image, From: sr.Source.SchemaAfter, Target: sr.Target}
 	if sr.Image != nil {
@@ -1240,10 +1244,19 @@ func (c *Controller) planSchemaRevert(ctx context.Context, actor Actor, req Requ
 			return Plan{}, err
 		}
 		resolved.Kind = "deploy"
+		// An adoption's plan leaves out some of the operation's checks of this release; an ordinary plan makes them all.
+		if req.Adopt {
+			if _, _, err = c.checkRevertRelease(ctx, resolved); err != nil {
+				return Plan{}, err
+			}
+		}
 		if plan, err = c.plan(ctx, actor, resolved); err != nil {
 			return Plan{}, err
 		}
 		summary.RollbackRelease = sr.Image.ID
+	}
+	if err = c.checkCommandPlacement(ctx, sr.Prepared.Request.Manifest, sr.Prepared.Request.App); err != nil {
+		return Plan{}, err
 	}
 	plan.SchemaRevert = &summary
 	return plan, nil

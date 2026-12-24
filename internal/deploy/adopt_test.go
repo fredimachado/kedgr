@@ -2,8 +2,10 @@ package deploy
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -949,5 +951,93 @@ func TestRollbackAdoptsAStoredReleaseBesideAUsersOwnIngressApp(t *testing.T) {
 	}
 	if applied, err := f.store.Applied(ctx, "api"); err != nil || applied.OperationID != back.ID || !strings.Contains(string(applied.Manifest), "ghcr.io/acme/proxy") {
 		t.Fatalf("applied %q %s: %v", applied.OperationID, applied.Manifest, err)
+	}
+}
+
+// The dry run of an adopting rollback plans the stored release, which is what the rollback then adopts.
+func TestAdoptingRollbackDryRunPlansTheStoredRelease(t *testing.T) {
+	dir := t.TempDir()
+	f := newIngressFixtureWithStore(t, openStoreAt(t, dir))
+	ctx := t.Context()
+	admin := Actor{ID: "admin", Admin: true}
+	f.applyIngress("apply", ingressManifest(t, ""))
+	m := adoptableIngressApp(t, f)
+	adopt := func(id string) state.Release {
+		t.Helper()
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: id, Adopt: true, App: "api", Manifest: m}}); op.State != "succeeded" {
+			t.Fatalf("adoption %s: %s", op.State, op.Err)
+		}
+		rel, err := f.store.Applied(ctx, "api")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rel
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	operations := func() (n int) {
+		t.Helper()
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM operations`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := operations()
+	first, err := f.ctrl.Plan(ctx, admin, Request{DeployRequest: api.DeployRequest{Adopt: true, DryRun: true, App: "api", Manifest: m}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := adopt("adopt-1")
+	role := m.Apps["api"].Roles["web"]
+	role.Hostnames = []string{"new.example.com"}
+	m.Apps["api"].Roles["web"] = role
+	adopt("adopt-2")
+
+	req := Request{DeployRequest: api.DeployRequest{Kind: "rollback", App: "api", Adopt: true, DryRun: true, TargetRelease: target.ID}}
+	plan, err := f.ctrl.Plan(ctx, admin, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.RollbackRelease != target.ID || plan.Image != target.Digest || !reflect.DeepEqual(plan.Roles, first.Roles) || !reflect.DeepEqual(plan.Changes, first.Changes) || plan.Diff != nil {
+		t.Fatalf("plan %+v, want the adoption of release %d as %+v", plan, target.ID, first)
+	}
+	var added []string
+	if plan.Ingress != nil {
+		for _, change := range plan.Ingress.Changes {
+			if change.Route == "add" {
+				added = append(added, change.Hostname)
+			}
+		}
+	}
+	if !reflect.DeepEqual(added, []string{"api.example.com"}) {
+		t.Fatalf("planned ingress %+v, want the route of the stored release", plan.Ingress)
+	}
+
+	unknown := req
+	unknown.TargetRelease = target.ID + 100
+	if _, err := f.ctrl.Plan(ctx, admin, unknown); err == nil || err.Error() != "rollback release unavailable" {
+		t.Errorf("unknown release: %v", err)
+	}
+	if _, err := f.ctrl.Plan(ctx, Actor{ID: "ci"}, unknown); err == nil || err.Error() != "adoption requires administrator access" {
+		t.Errorf("not an administrator: %v", err)
+	}
+
+	req.DryRun, req.RequestID = false, "back"
+	back := f.run(req)
+	if back.State != "succeeded" {
+		t.Fatalf("rollback %s: %s", back.State, back.Err)
+	}
+	if applied, err := f.store.Applied(ctx, "api"); err != nil || applied.OperationID != back.ID || applied.Digest != plan.Image {
+		t.Fatalf("applied %+v: %v", applied, err)
+	}
+	if got := describeRules(f.tunnelConfig(f.tunnel().ID)); !reflect.DeepEqual(got, []string{"api.example.com||http://existing-api:8080", "||http_status:404"}) {
+		t.Fatalf("tunnel rules %v", got)
+	}
+	// The two adoptions and the rollback: no dry run, planned or refused, recorded one.
+	if got := operations() - before; got != 3 {
+		t.Fatalf("%d operations recorded, want 3", got)
 	}
 }

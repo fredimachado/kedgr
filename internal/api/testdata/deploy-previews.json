@@ -1,6 +1,6 @@
 {
   "deploys": "{\"app\":\"api\",\"image\":\"ghcr.io/acme/api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"roles\":[\"web\"],\"diff\":{\"new\":true}}\n",
-  "rollback": "{\"app\":\"api\",\"image\":\"ghcr.io/acme/api@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\"tag\":\"seed1\",\"roles\":[\"web\"],\"diff\":{\"changes\":[{\"area\":\"image\",\"change\":\"sha256:bbbbbbbbbbbb… -\\u003e sha256:a1a1a1a1a1a1…   (seed2 -\\u003e seed1)\"}]}}\n",
+  "rollback": "{\"app\":\"api\",\"image\":\"ghcr.io/acme/api@sha256:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\",\"tag\":\"seed1\",\"roles\":[\"web\"],\"rollback_release\":1,\"diff\":{\"changes\":[{\"area\":\"image\",\"change\":\"sha256:bbbbbbbbbbbb… -\\u003e sha256:a1a1a1a1a1a1…   (seed2 -\\u003e seed1)\"}]}}\n",
   "restart": "{\"app\":\"api\",\"image\":\"\",\"roles\":[\"web\"]}\n",
   "scale": "{\"app\":\"api\",\"image\":\"\",\"roles\":[\"web\"]}\n",
   "exec": "{\"app\":\"api\",\"image\":\"\",\"roles\":null,\"command\":[\"true\"],\"exec\":{\"target\":\"demo-api-web\"}}\n",

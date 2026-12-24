@@ -2086,7 +2086,7 @@ A protected project deploy using tags checks every app before asking for one con
 
 When an older agent returns only the compact plan, an ordinary `--diff` dry run shows that plan and says field detail is unavailable. A detailed preview fails because it cannot establish the comparison. To deploy with the field diff, upgrade the agent. You can also run the deploy without `--diff`. With `--json`, adding `--diff` preserves the existing JSON output. `--diff` cannot be combined with `--adopt`.
 
-`kedgr rollback <app> --dry-run` shows the same lines for the release that runs now and the one it returns to. An `--adopt` dry run keeps its own list of differences.
+`kedgr rollback <app> --dry-run` shows the same lines for the release that runs now and the one it returns to. An `--adopt` dry run keeps its own list of differences. A rollback's plan names the release it returns to as `rollback_release` (with `--revert-schema`, as `schema_revert.rollback_release`, only when it rolls back the image).
 
 The dry run for an image app prints the plan as JSON when you add `--json`. The diff is its `diff` key, as a list of `{"area", "change"}` entries:
 
@@ -4018,7 +4018,7 @@ plan:
     web      replicas 2 -> 3
 ```
 
-A held deploy or rollback carries what it changes, so the person who approves it sees the difference and not only the target: a changed command, a removed health check or a new hostname looks different from a version bump.
+A held deploy or rollback carries what it changes, so the person who approves it sees the difference and not only the target: a changed command, a removed health check or a new hostname looks different from a version bump. A held rollback also names the release it returns to (`rollback_release`; a schema revert in `schema_revert`, only when it rolls back the image), and the approval is refused if that release has changed since the request.
 
 The exit code is **`3`**: not done, not failed. With `--json` it prints the answer as JSON.
 
