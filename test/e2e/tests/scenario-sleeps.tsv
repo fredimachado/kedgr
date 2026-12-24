@@ -53,8 +53,10 @@ test/e2e/scenarios/28-alert-webhook.sh	260	sleep 30	Observe the unknown heartbea
 test/e2e/scenarios/28-alert-webhook.sh	269	sleep 3	Allow the agent to stop before clearing webhook posts.
 test/e2e/scenarios/28-alert-webhook.sh	271	sleep 25	Wait for missing heartbeat pings after the agent stops.
 test/e2e/scenarios/28-alert-webhook.sh	294	  sleep 0.25	Poll for the failed deploy notification.
-test/e2e/scenarios/29-host-checks.sh	50	  --entrypoint sleep "$REG/e2e/web@$WEB_V1_DIGEST" 3600 2>&1); code=$?	Keep the public-port fixture container running.
-test/e2e/scenarios/29-host-checks.sh	87	    sleep 3	Poll for the host check to appear.
+test/e2e/scenarios/29-host-checks.sh	56	  --entrypoint sleep "$REG/e2e/web@$WEB_V1_DIGEST" 3600 2>&1); code=$?	Keep the public-port fixture container running.
+test/e2e/scenarios/29-host-checks.sh	93	    sleep 3	Poll for the host check to appear.
+test/e2e/scenarios/29-host-checks.sh	139	  "$REG/e2e/web@$WEB_V1_DIGEST" -c 'i=0; while [ $i -lt 400 ]; do sleep 3 & i=$((i + 1)); done; wait' 2>&1); code=$?	Hold the processes that push the container over its memory limit.
+test/e2e/scenarios/29-host-checks.sh	163	  sleep 3	Poll until the monitor stores the out-of-memory warning.
 test/e2e/scenarios/30-drift.sh	18	    entrypoint: ["sleep", "3600"]	Keep the compose fixture container running for the scenario.
 test/e2e/scenarios/30-drift.sh	70	  sleep 1	Poll for the replica drift warning.
 test/e2e/scenarios/32-command-backup.sh	85	    command: ["sh", "-c", "echo data; sleep 12; echo late"]	Keep the backup container alive to inspect its log driver and label.

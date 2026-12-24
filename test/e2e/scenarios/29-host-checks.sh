@@ -3,22 +3,28 @@
 # every address, so public_ports warns and names that port, and the doctor still exits 0 with the check not critical. The
 # port leaves the detail once the container is gone. kedgr checks --cluster lists both host checks. reboot_required reports what the
 # host's own reboot-required file says, and is left out on a host without the update notifier. Nothing is written on the host.
+# oom_kills warns after a container is killed at its own memory limit. Its counter belongs to the whole host, which other runs
+# share, so the scenario never expects it to be ok or to count a certain number. undervoltage exists only on a Raspberry Pi.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
 
 name="$PROJECT-$ENVN-public-port"
+oom_name="$PROJECT-$ENVN-oom"
 owner="$FIXTURE_ID.$(openssl rand -hex 8)"
+# owned_container NAME: the ID of container NAME when this run created it.
 owned_container() {
-  d inspect --format '{{.Id}} {{index .Config.Labels "kedgr.e2e.fixture"}}' "$name" 2>/dev/null |
+  d inspect --format '{{.Id}} {{index .Config.Labels "kedgr.e2e.fixture"}}' "$1" 2>/dev/null |
     awk -v owner="$owner" '$2 == owner { print $1 }'
 }
 cleanup() {
-  local id
-  id=$(owned_container) || return 0
-  if [ -n "$id" ]; then
-    d rm -f "$id" >/dev/null || echo "could not remove the public port fixture" >&2
-  fi
+  local container id
+  for container in "$name" "$oom_name"; do
+    id=$(owned_container "$container") || continue
+    if [ -n "$id" ]; then
+      d rm -f "$id" >/dev/null || echo "could not remove the fixture $container" >&2
+    fi
+  done
 }
 trap cleanup EXIT
 
@@ -103,7 +109,7 @@ if [ -d /usr/share/update-notifier ]; then
 fi
 
 # 5. Once the container is removed, its port is gone from the detail and the doctor still exits 0.
-id=$(owned_container)
+id=$(owned_container "$name")
 [ -n "$id" ] || { fail "remove the container" "fixture ownership could not be verified"; finish; }
 out=$(d rm -f "$id" 2>&1); code=$?
 expect_code "remove the container" 0 "$code" "$out"
@@ -111,5 +117,55 @@ wait_for "port $port released" port_free "$port"
 json=$(HOME="$RUN/doctor-no-copy" adm doctor --json 2>"$RUN/doctor-keycopy-stderr"); code=$?
 expect_code "doctor exits 0 once the container is gone" 0 "$code" "$json"
 expect_not_contains "public_ports no longer names the port" "$json" "$port on 0.0.0.0"
+
+# 6. undervoltage follows the host's own sensor.
+if grep -qx rpi_volt /sys/class/hwmon/hwmon*/name 2>/dev/null; then
+  expect_contains "undervoltage is checked on a Raspberry Pi" "${json//[[:space:]]/}" '"name":"undervoltage"'
+else
+  expect_not_contains "undervoltage is left out on a host without the sensor" "${json//[[:space:]]/}" '"name":"undervoltage"'
+fi
+
+# 7. A container that outgrows its own memory limit is killed. Many small processes reach the limit at once, where one large
+# allocation can swap for minutes. They end after 3 seconds if the daemon does not enforce the limit.
+oom_detail() { jq -er '[.checks[] | select(.name == "oom_kills")] | select(length == 1) | .[0].detail' <<< "$1"; }
+kill_count() { awk '$1 == "oom_kill" { print $2 }' /proc/vmstat; }
+kills=$(kill_count)
+[[ $kills =~ ^[0-9]+$ ]] || { fail "read the kernel's oom_kill counter" "not a number: '$kills'"; finish; }
+existing=$(d ps -aq --no-trunc --filter "name=^/${oom_name}\$") || exit 1
+[ -z "$existing" ] || { fail "create the memory fixture" "container name already exists"; finish; }
+json=$(HOME="$RUN/doctor-no-copy" adm doctor --json 2>"$RUN/doctor-keycopy-stderr") && detail_before=$(oom_detail "$json") ||
+  { fail "read oom_kills before the kill" "$json"; finish; }
+out=$(D_TIMEOUT=60 d run --name "$oom_name" --label "kedgr.e2e.fixture=$owner" --memory 16m --memory-swap 16m --entrypoint sh \
+  "$REG/e2e/web@$WEB_V1_DIGEST" -c 'i=0; while [ $i -lt 400 ]; do sleep 3 & i=$((i + 1)); done; wait' 2>&1); code=$?
+expect_code "the container is killed at its memory limit" 137 "$code" "$out"
+# timeout also exits 137 when it has to kill the docker command, so the container's own state decides.
+killed=$(d inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' "$oom_name" 2>&1)
+expect_eq "Docker reports the out-of-memory kill" "137 true" "$killed"
+[ "$killed" = "137 true" ] || finish
+[ "$(kill_count)" -gt "$kills" ] || { fail "the kernel counts the kill" "oom_kill stayed at $kills"; finish; }
+json=$(HOME="$RUN/doctor-no-copy" adm doctor --json 2>"$RUN/doctor-keycopy-stderr"); code=$?
+expect_code "doctor exits 0 with the oom_kills warning" 0 "$code" "$json"
+expect_contains "oom_kills is a warning, not critical" "${json//[[:space:]]/}" '"name":"oom_kills","ok":false,"critical":false'
+detail_after=$(oom_detail "$json") || { fail "read oom_kills after the kill" "$json"; finish; }
+if [ "$detail_after" != "$detail_before" ]; then
+  pass "the oom_kills detail changes with the kill"
+else
+  fail "the oom_kills detail changes with the kill" "still: $detail_after"
+fi
+expect_contains "oom_kills says where to look" "$json" "Run journalctl -k on the server to see which"
+
+# oom_warned: true when the monitor has stored the warning. It runs the check every minute.
+oom_warned() {
+  adm checks --cluster --json | jq -e 'any(.[]; .name == "oom_kills" and .state == "warning" and (.detail | contains("ran out of memory: ")))' >/dev/null
+}
+for _ in $(seq 1 40); do
+  oom_warned && break
+  sleep 3
+done
+if oom_warned; then
+  pass "checks --cluster shows the oom_kills warning"
+else
+  fail "checks --cluster shows the oom_kills warning" "$(adm checks --cluster --json 2>&1)"
+fi
 
 finish

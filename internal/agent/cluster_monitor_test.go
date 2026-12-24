@@ -40,7 +40,10 @@ func cutoverSample(t *testing.T, col *metrics.Collector) {
 }
 
 func TestHostChecksBelongOnlyToTheCluster(t *testing.T) {
-	setHostFiles(t, updateNotifierFiles(""))
+	files := updateNotifierFiles("")
+	files[vmstatFile] = vmstat(0)
+	files["sys/class/hwmon/hwmon1/name"], files[alarmFile] = "rpi_volt\n", "0\n"
+	setHostFiles(t, files)
 	synctest.Test(t, func(t *testing.T) {
 		sh, f, _, _ := clusterRouteFile(t)
 		sh.Engine = nil
@@ -51,7 +54,7 @@ func TestHostChecksBelongOnlyToTheCluster(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer h.Close()
-		want := []string{"disk:/", "docker_disk", "memory", "public_ports", "reboot_required"}
+		want := []string{"disk:/", "docker_disk", "memory", "oom_kills", "public_ports", "reboot_required", "undervoltage"}
 		for _, r := range h.order {
 			for _, check := range r.monitoring.checks(context.Background()) {
 				if slices.Contains(want, check.Name()) {

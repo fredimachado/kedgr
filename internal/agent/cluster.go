@@ -38,6 +38,7 @@ type Cluster struct {
 	hosted        []string // project/environment of each hosted environment, sorted
 	shared        Shared
 	samples       monitor.Samples
+	faults        *hostFaults
 	root          string
 	mu            sync.Mutex
 	remoteRoots   map[string]string
@@ -58,7 +59,7 @@ func OpenCluster(sh Shared, f File) (*Cluster, error) {
 		return nil, startupError{public: "cannot open cluster state", cause: err}
 	}
 	cluster := &Cluster{
-		store: s, alerts: f.Cluster.Alerts, alertConfig: Config{TelegramAPIURL: f.TelegramAPIURL, Listen: f.Listen}, hostname: hostname, hosted: hostedNames(f.Environments), shared: sh,
+		store: s, alerts: f.Cluster.Alerts, alertConfig: Config{TelegramAPIURL: f.TelegramAPIURL, Listen: f.Listen}, hostname: hostname, hosted: hostedNames(f.Environments), shared: sh, faults: newHostFaults(hostFiles),
 	}
 	if sh.Collector != nil {
 		cluster.samples = sh.Collector.Latest
@@ -132,6 +133,11 @@ func (c *Cluster) Start(ctx context.Context) {
 	}
 	go func() {
 		defer close(c.done)
+		var voltage sync.WaitGroup
+		defer voltage.Wait()
+		if c.faults != nil && c.faults.alarm != "" {
+			voltage.Go(func() { c.faults.watchVoltage(ctx, hostFiles, c.faults.alarm) })
+		}
 		c.mon.Run(ctx)
 	}()
 }
@@ -169,7 +175,7 @@ func (c *Cluster) checkSet(ctx context.Context) ([]monitor.Check, bool) {
 	if c.store != nil {
 		accepted = c.store.AcceptedPublicPorts
 	}
-	out = append(out, hostChecks(c.shared.Engine, c.alertConfig.Listen, accepted)...)
+	out = append(out, hostChecks(c.shared.Engine, c.alertConfig.Listen, accepted, c.faults)...)
 	multi, complete := c.clusterMultiServerChecks(ctx)
 	out = append(out, multi...)
 	trivyChecks, trivyComplete := c.trivyChecks()

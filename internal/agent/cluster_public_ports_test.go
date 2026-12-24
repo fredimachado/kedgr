@@ -62,7 +62,7 @@ func TestPublicPortsPreservesListenerEvidenceAfterDockerTimeout(t *testing.T) {
 				}
 				ctx, cancel := context.WithTimeout(t.Context(), hostDoctorTimeout)
 				defer cancel()
-				got := hostChecks(sh.Engine, f.Listen, h.cluster.store.AcceptedPublicPorts)[0].Run(ctx)
+				got := hostChecks(sh.Engine, f.Listen, h.cluster.store.AcceptedPublicPorts, nil)[0].Run(ctx)
 				wantState, wantFindings := monitor.Warning, 1
 				if accepted {
 					wantState, wantFindings = monitor.Unknown, 0
@@ -202,7 +202,7 @@ func TestPublicPortsUnknownPublicationCannotReportOK(t *testing.T) {
 		"[]":           {State: monitor.OK, Detail: "no port listens on a public address"},
 	} {
 		e, _ := doctorDockerContainers(t, nil, containers)
-		got := hostChecks(e, "", nil)[0].Run(context.Background())
+		got := hostChecks(e, "", nil, nil)[0].Run(context.Background())
 		if got.State != want.State || got.Detail != want.Detail || got.FindingsIncomplete != want.FindingsIncomplete || got.Findings == nil || len(got.Findings) != 0 {
 			t.Errorf("%s: %+v, want %+v without findings", containers, got, want)
 		}
@@ -245,7 +245,7 @@ func storedPublicPorts(t *testing.T, sockets map[string]string, host *acceptance
 	acceptBindings(t, c, accepted...)
 	c.Start(context.Background())
 	synctest.Wait()
-	return cutoverCheck(t, c, "public_ports"), hostDoctorChecks(context.Background(), e, "", c.store.AcceptedPublicPorts)[0].Detail
+	return cutoverCheck(t, c, "public_ports"), hostDoctorChecks(context.Background(), e, "", c.store.AcceptedPublicPorts, nil)[0].Detail
 }
 
 func TestStoredPublicPortsRetainsMissingSourceAtDetailLimit(t *testing.T) {
@@ -385,7 +385,7 @@ func TestAcceptedPortSurvivesDockerReadFailure(t *testing.T) {
 					}
 					var detail string
 					if path == "monitor" {
-						got := hostChecks(e, "", reader)[0].Run(context.Background())
+						got := hostChecks(e, "", reader, nil)[0].Run(context.Background())
 						want := monitor.OK
 						if failed {
 							want = monitor.Unknown
@@ -395,7 +395,7 @@ func TestAcceptedPortSurvivesDockerReadFailure(t *testing.T) {
 						}
 						detail = got.Detail
 					} else {
-						got := hostDoctorChecks(context.Background(), e, "", reader)[0]
+						got := hostDoctorChecks(context.Background(), e, "", reader, nil)[0]
 						if got.OK == failed || got.Critical {
 							t.Fatalf("failed=%t doctor: %+v", failed, got)
 						}

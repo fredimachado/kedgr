@@ -69,6 +69,7 @@ type Config struct {
 	// Hosted environments get read access to the cluster's readiness and persisted checks.
 	acceptedPublicPorts acceptedPortsReader
 	acceptPublicPorts   func(context.Context) (api.AcceptedPublicPorts, error)
+	hostFaults          *hostFaults
 	clusterChecks       func(context.Context) []api.Check
 	clusterCheckRows    func(context.Context) ([]clusterCheckRow, error)
 	hostedNames         []string
@@ -673,7 +674,7 @@ func (rt *routeRuntime) handleDoctor(call routeCall) {
 			checks = append(checks, check)
 		}
 	}
-	checks = append(checks, hostDoctorChecks(r.Context(), e, c.Listen, c.acceptedPublicPorts)...)
+	checks = append(checks, hostDoctorChecks(r.Context(), e, c.Listen, c.acceptedPublicPorts, c.hostFaults)...)
 	if swarmControl {
 		serversCtx, cancelServers := context.WithTimeout(r.Context(), doctorServersTimeout)
 		if check, ok := serversDoctorCheck(serversCtx, e); ok {

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -296,8 +297,14 @@ func setHostFiles(t *testing.T, files map[string]string) {
 	for name, body := range files {
 		m[name] = &fstest.MapFile{Data: []byte(body)}
 	}
+	setHostFS(t, m)
+}
+
+// setHostFS makes fsys the host's file system for the rest of the test.
+func setHostFS(t *testing.T, fsys fs.FS) {
+	t.Helper()
 	saved := hostFiles
-	hostFiles = m
+	hostFiles = fsys
 	t.Cleanup(func() { hostFiles = saved })
 }
 
@@ -547,7 +554,7 @@ func TestRebootCheckIsSkippedWhereTheHostHasNoMechanism(t *testing.T) {
 	if rebootMechanism(hostFiles) {
 		t.Fatal("a host without the update notifier has the mechanism")
 	}
-	for _, c := range hostChecks(nil, "10.0.0.5:9999", nil) {
+	for _, c := range hostChecks(nil, "10.0.0.5:9999", nil, nil) {
 		if c.Name() == "reboot_required" {
 			t.Fatal("reboot check on a host without the mechanism")
 		}
