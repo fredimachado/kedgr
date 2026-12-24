@@ -20,3 +20,5 @@
 - Decide recovery with a pure function over a closed set of typed observed
   states, with a default that refuses mutation, so an unknown state cannot
   authorise recovery.
+- A PR that adds a built-in command name fills the `upgrade-action` block of its description, because a manifest alias of
+  that name no longer runs.

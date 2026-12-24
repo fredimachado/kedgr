@@ -2,8 +2,9 @@
 # 05b-aliases proves manifest aliases on the real agent. The CLI expands an alias before it checks flags, so the agent gets an
 # ordinary request: an exec alias runs in the container, a history alias lists the release, and extra arguments reach the
 # command. The agent accepts the aliases key of the manifest it is sent. An alias that sets -e or takes a built-in name fails
-# config validate by name, as does an app named ingress, and an unknown name is an unknown command. The alias lookup reads
-# kedgr.yml from the working directory, so the scenario runs from the manifest directory, as a person in a checkout does.
+# config validate by name, as does an app named ingress, and an unknown name is an unknown command. A built-in command that
+# an alias names still runs, and warns on stderr. The alias lookup reads kedgr.yml from the working directory, so the
+# scenario runs from the manifest directory, as a person in a checkout does.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -39,6 +40,21 @@ expect_contains "run1 prints the extra arguments as a line of the output" "$out"
 out=$(cd /tmp && "$BIN" osinfo -e "$ENVN" --config "$RUN/admin.json" --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "alias osinfo runs from another directory with --manifest-dir" 0 "$code" "$out"
 expect_contains "osinfo from another directory prints the release" "$out" "Alpine"
+
+# An alias of a built-in name, as a manifest for an older CLI has it, does not run: the built-in does, and says so on stderr.
+{
+  base_manifest
+  printf 'aliases:\n  ps: "history web"\n'
+} | write_manifest
+"$BIN" ps -e "$ENVN" --config "$RUN/admin.json" --json >"$RUN/hidden.out" 2>"$RUN/hidden.err"
+code=$?
+expect_code "the built-in ps runs over an alias ps" 0 "$code" "$(cat "$RUN/hidden.err")"
+expect_eq "ps warns once on stderr" "warning: the built-in command ps hides the manifest's alias ps: rename the alias" "$(cat "$RUN/hidden.err")"
+if jq -e 'type == "array" and any(.[]; .app_key == "web")' "$RUN/hidden.out" >/dev/null; then
+  pass "ps --json stdout is still the app list"
+else
+  fail "ps --json stdout is still the app list" "$(cat "$RUN/hidden.out")"
+fi
 
 # An alias that sets the environment is refused by config validate, and the message names it.
 {

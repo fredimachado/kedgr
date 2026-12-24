@@ -29,7 +29,7 @@ func currentFixture(t *testing.T) string {
 
 func TestContextCurrentEmptyManifestDirectoryDisablesDiscovery(t *testing.T) {
 	t.Setenv("KEDGR_TOKEN_STORE", "none")
-	t.Chdir(writeAliasDir(t, "project: todo\n"))
+	t.Chdir(writeAliasDir(t, "project: todo\naliases:\n  context: history api\n"))
 	config := filepath.Join(t.TempDir(), "config.json")
 	data := `{"projects":{"shop":{"environments":{"prod":{"url":"http://localhost:1234","token_env":"SHOP_TOKEN"}}}}}`
 	if err := os.WriteFile(config, []byte(data), 0600); err != nil {

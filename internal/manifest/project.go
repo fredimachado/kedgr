@@ -100,3 +100,67 @@ func ProjectName(dir string) (name string, ok bool, err error) {
 	}
 	return head.Project, true, nil
 }
+
+// HasAlias reports whether dir's manifest of env has the alias name. It is asked before every command, so it reads no more
+// than the question needs: the aliases of the base file and, for a valid env, what overlayMerge would make of the overlay's.
+// Nothing else is checked. A file that cannot be read or decoded means no.
+func HasAlias(dir, env, name string) bool {
+	files := Files(env)
+	if !scope.ValidEnvironment(env) {
+		files = files[:1]
+	}
+	has := false
+	for i, file := range files {
+		top, err := topMapping(filepath.Join(dir, file))
+		if i > 0 && errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		j := keyIndex(top, "aliases")
+		if j < 0 {
+			continue
+		}
+		aliases := top.Content[j+1]
+		if aliases.Kind != yaml.MappingNode {
+			// A null removes the map and any other value replaces it: no name is left.
+			has = false
+		} else if k := keyIndex(aliases, name); k >= 0 {
+			has = !isNull(aliases.Content[k+1])
+		}
+	}
+	return has
+}
+
+// topMapping parses the mapping that the manifest file at path is, without decoding or checking what is in it. Only a
+// regular file, or a link to one, is opened: opening a pipe waits for a writer.
+func topMapping(path string) (*yaml.Node, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("not a regular file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxInput+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxInput {
+		return nil, errors.New("exceeds size limit")
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(b, &doc); err != nil {
+		return nil, err
+	}
+	if len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, errors.New("not a mapping")
+	}
+	return doc.Content[0], nil
+}
