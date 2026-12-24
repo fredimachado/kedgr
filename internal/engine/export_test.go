@@ -17,7 +17,7 @@ func NewRemoteHostForTest(r Remote, dial func(context.Context) (net.Conn, error)
 // NewOwnHostForTest is the Host of the agent's own Docker, reached through dial, for the tests in engine_test.
 func NewOwnHostForTest(t *testing.T, dial func(context.Context) (net.Conn, error)) Host {
 	e := newTestEngine(dial)
-	t.Cleanup(e.client.http.CloseIdleConnections)
+	t.Cleanup(e.http.CloseIdleConnections)
 	return e.localDaemon
 }
 
