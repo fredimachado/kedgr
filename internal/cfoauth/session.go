@@ -174,6 +174,9 @@ func (m *Manager) Login(ctx context.Context, in Authorization) (SessionInfo, err
 		raw, err := credstore.Bounded(ctx, m.store, m.storeTimeout).Get(m.key)
 		switch {
 		case err == nil:
+			if _, decErr := decodeSession(raw, m.client.clientID); decErr != nil {
+				return SessionInfo{}, ErrCorruptSession
+			}
 			beforeRaw = raw
 			beforeChecked = true
 		case errors.Is(err, credstore.ErrNotFound):

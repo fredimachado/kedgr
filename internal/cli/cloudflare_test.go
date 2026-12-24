@@ -395,6 +395,96 @@ func TestCloudflareLoginInteractionAndJSON(t *testing.T) {
 	})
 }
 
+func TestCloudflareLoginRefusesUnreadableSessionWithoutBrowser(t *testing.T) {
+	t.Setenv("CI", "")
+	fake := cftest.NewOAuthFake()
+	mux := http.NewServeMux()
+	fake.Register(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	const clientID = "000000000000000000000000000000c9"
+	mem := credtest.NewMemory()
+	const corrupt = `{"v":999,"corrupt":true}`
+	if err := mem.Set(credstore.Key{
+		URL:         "https://dash.cloudflare.com",
+		Project:     "cloudflare",
+		Environment: "operator",
+		Variable:    "oauth-session",
+	}, corrupt); err != nil {
+		t.Fatal(err)
+	}
+
+	prevRuntime := cloudflareRuntimeProvider
+	prevSession := cloudflareSessionProvider
+	prevTTY := cloudflareIsTTY
+	prevOpen := cloudflareBrowserOpener
+	prevCtx := cloudflareCommandContext
+	t.Cleanup(func() {
+		cloudflareRuntimeProvider = prevRuntime
+		cloudflareSessionProvider = prevSession
+		cloudflareIsTTY = prevTTY
+		cloudflareBrowserOpener = prevOpen
+		cloudflareCommandContext = prevCtx
+	})
+	cloudflareRuntimeProvider = func() (cloudflareRuntime, error) {
+		return cloudflareRuntime{
+			AuthorizeURL: srv.URL + "/oauth2/auth",
+			TokenURL:     srv.URL + "/oauth2/token",
+			RevokeURL:    srv.URL + "/oauth2/revoke",
+			CallbackURL:  "http://127.0.0.1:0/oauth/callback",
+			APIBase:      srv.URL + "/client/v4",
+			StateDir:     t.TempDir(),
+			ClientID:     clientID,
+			Namespace:    "kedgr-cloudflare-test-" + clientID,
+			SessionStore: func(string) (credstore.Store, error) { return mem, nil },
+		}, nil
+	}
+	cloudflareSessionProvider = cloudflareSession
+	cloudflareIsTTY = func(any) bool { return true }
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cloudflareCommandContext = func() (context.Context, func() bool) {
+		return ctx, func() bool { return false }
+	}
+
+	var browserCalls atomic.Int32
+	cloudflareBrowserOpener = func(context.Context, string) error {
+		browserCalls.Add(1)
+		cancel()
+		return nil
+	}
+
+	var out, errBuf bytes.Buffer
+	code := runCloudflare([]string{"login"}, &out, &errBuf)
+	if browserCalls.Load() != 0 {
+		t.Fatalf("browser launched %d times, want 0", browserCalls.Load())
+	}
+	if code != 1 {
+		t.Fatalf("exit %d, want 1; stdout %q stderr %q", code, out.String(), errBuf.String())
+	}
+	advice := "saved Cloudflare session is unreadable; run kedgr cloudflare logout before signing in again"
+	if !strings.Contains(errBuf.String(), advice) {
+		t.Fatalf("stderr %q missing advice %q", errBuf.String(), advice)
+	}
+	if extractLocalStartURL(errBuf.String()) != "" || extractLocalStartURL(out.String()) != "" {
+		t.Fatalf("printed a start link; stdout %q stderr %q", out.String(), errBuf.String())
+	}
+	if n := len(fake.Calls()); n != 0 {
+		t.Fatalf("provider calls = %d (%+v), want 0", n, fake.Calls())
+	}
+	got, getErr := mem.Get(credstore.Key{
+		URL:         "https://dash.cloudflare.com",
+		Project:     "cloudflare",
+		Environment: "operator",
+		Variable:    "oauth-session",
+	})
+	if getErr != nil || got != corrupt {
+		t.Fatalf("stored session changed: got %q err %v", got, getErr)
+	}
+}
+
 func TestCloudflareUsagePrecedesCredentials(t *testing.T) {
 	prev := cloudflareRuntimeProvider
 	t.Cleanup(func() { cloudflareRuntimeProvider = prev })
