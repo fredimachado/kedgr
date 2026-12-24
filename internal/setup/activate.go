@@ -28,6 +28,12 @@ const (
 // configuration directory and the data directory.
 func AgentMarkers() []string { return []string{unitPath, agentConfigDir, dataDir} }
 
+// stdinLengthCheck refuses a short stdin capture under set -e before the script replaces a live file.
+// file is a shell word naming the captured bytes, such as "$tmp" or a quoted path.
+func stdinLengthCheck(file string, n int) string {
+	return fmt.Sprintf("[ \"$(wc -c < %s)\" -eq %d ]\n", file, n)
+}
+
 // guardUnit names the transient rollback unit.
 const guardUnit = "kedgr-activation-guard"
 

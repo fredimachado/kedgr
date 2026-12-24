@@ -146,8 +146,9 @@ func TestSetupDryRunVerboseListsWhatARealRunSends(t *testing.T) {
 		t.Errorf("the dry run's log does not list the reads it ran:\n%s", dryErr)
 	}
 	// Every script the real run sends is in the dry run's log.
-	for _, sc := range realLog.all {
-		if !slices.Contains(dryLog.all, sc) {
+	dryNorm := normalizeUploadLengths(dryLog.all)
+	for _, sc := range normalizeUploadLengths(realLog.all) {
+		if !slices.Contains(dryNorm, sc) {
 			t.Errorf("a real run sends a script the dry run does not list:\n%s", sc)
 		}
 	}
@@ -161,7 +162,9 @@ func TestSetupDryRunVerboseListsWhatARealRunSends(t *testing.T) {
 		if glyph != "·" && glyph != "–" {
 			continue
 		}
-		if !slices.Equal(sorted(withoutProbes(dryLog.byStep[step])), sorted(withoutProbes(realLog.byStep[step]))) {
+		dryCmds := normalizeUploadLengths(withoutProbes(dryLog.byStep[step]))
+		realCmds := normalizeUploadLengths(withoutProbes(realLog.byStep[step]))
+		if !slices.Equal(sorted(dryCmds), sorted(realCmds)) {
 			t.Errorf("%s: the dry run lists\n%q\nthe real run sends\n%q", step, dryLog.byStep[step], realLog.byStep[step])
 		}
 	}
@@ -206,6 +209,18 @@ func withoutProbes(scripts []string) []string {
 		if !strings.Contains(sc, "uname -s") && !strings.Contains(sc, "# hosted path probe") {
 			out = append(out, sc)
 		}
+	}
+	return out
+}
+
+// agentConfigNewLengthEq matches only the completeness check for agent.json.new. Dry and real runs may disagree on that
+// number alone: the dry run's configuration has no admin token entry yet, so it is shorter. Other -eq values stay exact.
+var agentConfigNewLengthEq = regexp.MustCompile(`(\[ "\$\(wc -c < '/etc/kedgr/agent\.json\.new'\)" -eq )\d+`)
+
+func normalizeUploadLengths(scripts []string) []string {
+	out := make([]string, len(scripts))
+	for i, sc := range scripts {
+		out[i] = agentConfigNewLengthEq.ReplaceAllString(sc, `${1}N`)
 	}
 	return out
 }

@@ -59,7 +59,7 @@ func TestSetupNeverRenamesTheAgentServer(t *testing.T) {
 	if ok || r.Step != "check" || r.Status != StatusFailed || r.Detail != "the agent's server is named old; setup does not rename it" {
 		t.Fatalf("got %+v", r)
 	}
-	if f.ran(configPath+".new") || f.ran(configWriteScript()) {
+	if f.ran(configPath+".new") || f.ran("cat > "+configPath+".new") {
 		t.Fatal("a configuration write was sent")
 	}
 	for _, sc := range f.scripts() {

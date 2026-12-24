@@ -14,11 +14,12 @@ import (
 func unitContent() []byte { return bytes.ReplaceAll(systemd.Unit, []byte("\r\n"), []byte("\n")) }
 
 // unitScript installs the unit that arrives on the script's standard input, and reloads systemd.
-func unitScript() string {
+func unitScript(expectedBytes int) string {
 	return "set -e\numask 022\n" +
 		"tmp=$(mktemp " + unitPath + ".XXXXXX)\n" +
 		"trap 'rm -f \"$tmp\"' EXIT\n" +
 		"cat > \"$tmp\"\n" +
+		stdinLengthCheck(`"$tmp"`, expectedBytes) +
 		"chmod 0644 \"$tmp\"\n" +
 		"mv -f \"$tmp\" " + unitPath + "\n" +
 		"systemctl daemon-reload\n"
@@ -80,7 +81,7 @@ func serviceStep(ctx context.Context, s *Session) (string, string, error) {
 			s.Log.Would(prepareProbeScript(staged))
 		}
 		if s.unitChanged {
-			s.Log.Would(unitScript())
+			s.Log.Would(unitScript(len(unit)))
 		}
 		if enable {
 			s.Log.Would(enableScript)
@@ -101,7 +102,7 @@ func serviceStep(ctx context.Context, s *Session) (string, string, error) {
 		}
 	}
 	if s.unitChanged {
-		res, err := s.R.Run(ctx, unitScript(), bytes.NewReader(unit))
+		res, err := s.R.Run(ctx, unitScript(len(unit)), bytes.NewReader(unit))
 		if err != nil {
 			return "", "", fmt.Errorf("installing kedgr.service: %w", err)
 		}
