@@ -25,7 +25,7 @@ OLD_CFG=$RUN/old/agent.json
 # answers, as start_agent does for the fixture's own binary.
 start_with() {
   local bin=$1 cfg=${2:-$RUN/agent.json} i
-  spawn "$RUN/agent.pid" "$LOG/agent.log" "$bin" agent --config "$cfg"
+  spawn "$RUN/agent.pid" "$LOG/agent.log" "$bin" agent --config "$cfg" || return 1
   for i in $(seq 1 120); do
     if curl_local -f -o /dev/null "http://$AGENT_LISTEN/healthz" 2>/dev/null; then
       return 0

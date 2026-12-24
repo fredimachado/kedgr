@@ -243,30 +243,67 @@ owned() {
   return 1
 }
 
-# stop_proc PIDFILE BINARY: asks the process to exit (SIGTERM), waits up to 10 s, then kills it.
+# ended PID: true once PID has closed its files: it is gone, or a zombie with no other thread left. Its command line
+# empties before its sockets close, so owned turns false while it may still listen.
+ended() {
+  local status
+  status=$(cat "/proc/$1/status" 2>/dev/null) || return 0
+  [[ $status == *$'\nState:\tZ'*$'\nThreads:\t1\n'* ]]
+}
+
+# await_end PID: waits up to 10 s for PID to end.
+await_end() {
+  local i
+  for i in $(seq 1 50); do
+    ended "$1" && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+# stop_proc PIDFILE BINARY: asks the process to exit (SIGTERM), waits up to 10 s, then kills it. It returns once the
+# process has ended. One that outlives the kill keeps its pid file and fails the call.
 stop_proc() {
-  local pid i
+  local pid
   if ! owned "$1" "$2"; then
     rm -f "$1"
     return 0
   fi
   pid=$(cat "$1")
   kill -TERM "$pid" 2>/dev/null
-  for i in $(seq 1 50); do
-    owned "$1" "$2" || break
-    sleep 0.2
-  done
-  if owned "$1" "$2"; then
+  if ! await_end "$pid"; then
     kill -KILL "$pid" 2>/dev/null
+    await_end "$pid" || { echo "$2 (pid $pid) still runs after SIGKILL" >&2; return 1; }
   fi
   rm -f "$1"
 }
 
+# free_listen ADDR WHAT: fails when something listens on ADDR, naming the process when it is readable. A process left
+# from an earlier run answers like a new one, so waiting for an answer cannot tell them apart.
+free_listen() {
+  local listing by='a process this user cannot read'
+  listing=$(ss -Hltnp "sport = :${1##*:}") || { echo "$2: cannot list the listeners to check $1" >&2; return 1; }
+  # A wildcard listener holds the port on every address.
+  listing=$(awk -v a="$1" -v p="${1##*:}" '$4 == a || $4 == "0.0.0.0:" p || $4 == "*:" p || $4 == "[::]:" p' <<<"$listing")
+  [ -n "$listing" ] || return 0
+  if [[ $listing =~ pid=([0-9]+) ]]; then
+    by="pid ${BASH_REMATCH[1]} ($(tr '\0' ' ' 2>/dev/null < "/proc/${BASH_REMATCH[1]}/cmdline"))"
+  fi
+  echo "$2: $1 is already in use by $by" >&2
+  return 1
+}
+
 # spawn PIDFILE LOGFILE COMMAND [ARGS]: starts COMMAND detached in its own session, appends its output to LOGFILE and
-# writes its pid to PIDFILE. The shell execs the command, so the recorded pid is the command's own.
+# writes its pid to PIDFILE. The shell execs the command, so the recorded pid is the command's own. It starts nothing
+# when the address COMMAND would listen on is held: that of a first argument -listen, or of an agent's --config.
 spawn() {
-  local pidfile=$1 logfile=$2
+  local pidfile=$1 logfile=$2 addr=
   shift 2
+  case "${2:-} ${3:-}" in
+    '-listen '*) addr=$3 ;;
+    'agent --config') addr=$(jq -r '.listen // empty' "$4" 2>/dev/null) ;;
+  esac
+  [ -z "$addr" ] || free_listen "$addr" "${1##*/}" || return 1
   setsid sh -c 'echo $$ > "$1"; shift; exec "$@"' sh "$pidfile" "$@" >>"$logfile" 2>&1 </dev/null &
 }
 
@@ -464,7 +501,7 @@ env_cmd() {
 # /healthz needs no token and names no environment. It gives up early when the process has died.
 start_agent() {
   local i
-  spawn "$RUN/agent.pid" "$LOG/agent.log" "$BIN" agent --config "$RUN/agent.json"
+  spawn "$RUN/agent.pid" "$LOG/agent.log" "$BIN" agent --config "$RUN/agent.json" || return 1
   for i in $(seq 1 120); do
     if curl_local -f -o /dev/null "http://$AGENT_LISTEN/healthz" 2>/dev/null; then
       return 0
@@ -478,7 +515,8 @@ start_agent() {
   return 1
 }
 
-stop_agent() { stop_proc "$RUN/agent.pid" "$BIN"; }
+# Scenarios run release and overlay builds as this agent too, so it is known by its configuration under $RUN.
+stop_agent() { stop_proc "$RUN/agent.pid" "agent --config $RUN/"; }
 
 # start_agent2: starts a second agent on the same Docker daemon with one hosted environment
 # ($PROJECT, ${ENVN}c, state $RUN/state2, its own key, admin token and network). Writes $RUN/agent2.json
@@ -508,7 +546,7 @@ start_agent2() {
   "$BIN" context add --project "$PROJECT" -e "$env" --url "http://$AGENT2_LISTEN" --token-env "$var" --config "$RUN/admin.json" >/dev/null || return 1
   # Record the child's pid in the parent at launch so an EXIT trap can stop it even if the
   # detached shell never manages to write the pid file itself.
-  spawn "$RUN/agent2.pid" "$LOG/agent2.log" "$BIN" agent --config "$RUN/agent2.json"
+  spawn "$RUN/agent2.pid" "$LOG/agent2.log" "$BIN" agent --config "$RUN/agent2.json" || return 1
   child=$!
   if ! printf '%s\n' "$child" >"$RUN/agent2.pid"; then
     kill -TERM "$child" 2>/dev/null || :

@@ -148,7 +148,7 @@ reserve_port() {
 
 start_fixture_agent() {
   agent_bin=$1
-  spawn "$pidfile" "$LOG/pre-rename-$2.log" "$agent_bin" agent --config "$pre/$2.json"
+  spawn "$pidfile" "$LOG/pre-rename-$2.log" "$agent_bin" agent --config "$pre/$2.json" || die "$2 agent was not spawned"
   child=$!
   if ! wait_for "$2 agent" curl_local --max-time 2 -o /dev/null "http://$AGENT2_LISTEN/healthz" ||
      ! owned "$pidfile" "$agent_bin"; then

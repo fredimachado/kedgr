@@ -98,13 +98,13 @@ with sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True) as db:
     row = db.execute("SELECT notified_state FROM checks WHERE environment = ? AND name = ?", (sys.argv[2], "probe:broken")).fetchone()
     sys.exit(0 if row and row[0] == "critical" else 1)' "$RUN/state/state.db" "$ENVN"
 }
-agent_stopped() { ! owned "$RUN/agent.pid" "$BIN"; }
+# finish_senders waits for the process to end, so that start_agent finds its port free.
 finish_senders() {
   local pid
   owned "$RUN/agent.pid" "$BIN" || return 1
   pid=$(cat "$RUN/agent.pid") || return 1
   kill -TERM "$pid" || return 1
-  wait_for "agent shutdown" agent_stopped || return 1
+  wait_for "agent shutdown" ended "$pid" || return 1
   rm -f "$RUN/agent.pid"
 }
 expect_tg_count() {
