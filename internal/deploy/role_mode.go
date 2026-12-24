@@ -79,14 +79,3 @@ func specGlobalMode(spec json.RawMessage) (global, ok bool) {
 		return false, false
 	}
 }
-
-// modeRefusal returns the typed reason of a checkRoleModes or adoption-mode error, or the zero Reason for any other error.
-func modeRefusal(err error) reason.Reason {
-	if r, ok := reason.From(err); ok {
-		switch r.Code() {
-		case reason.RoleModeSwitch, reason.BoundServiceUnavailable, reason.AdoptRoleMode:
-			return r
-		}
-	}
-	return reason.Reason{}
-}

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -13,12 +14,17 @@ import (
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/reason"
+	"kedgr/internal/state"
 )
 
 type adoptPlanEngine struct {
 	planEngine
 	spec       json.RawMessage
 	inspectErr error
+}
+
+func (adoptPlanEngine) InspectImage(context.Context, string) (engine.Image, error) {
+	return engine.Image{ID: "image"}, nil
 }
 
 func (e adoptPlanEngine) InspectService(_ context.Context, _ string) (engine.ServiceSnapshot, error) {
@@ -319,5 +325,138 @@ func TestAdoptionDryRunAndOperationShowFixedRefusals(t *testing.T) {
 	// Sanity check: controller uses deploy.Refusal through PublicMessage.
 	if !deploy.PublicMessage("adoption selector must match the running digest") {
 		t.Fatal("PublicMessage rejected adoption selector refusal")
+	}
+}
+
+// An agent's adopting rollback on a protected environment is held with its plan, and the approval carries it out.
+func TestHeldAdoptingRollbackCanBeApproved(t *testing.T) {
+	f := newApprovalFixture(t, true, nil)
+	ctx := t.Context()
+	image := "ghcr.io/acme/api@sha256:" + strings.Repeat("a", 64)
+	spec, err := json.Marshal(map[string]any{
+		"Name": "existing-api",
+		"Mode": map[string]any{"Replicated": map[string]any{"Replicas": 1}},
+		"TaskTemplate": map[string]any{
+			"ContainerSpec": map[string]any{"Image": image, "Healthcheck": map[string]any{"Test": []any{"CMD", "true"}}},
+			"Networks":      []any{map[string]any{"Target": "net"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := adoptPlanEngine{spec: spec}
+	f.ctrl.Engine = eng
+	f.ctrl.Hosts = hostOf(eng)
+	t.Cleanup(func() { drainApprovalController(t, f.ctrl) })
+	release := json.RawMessage(strings.Replace(apManifestSource, `"web":{}`, `"web":{"service":"existing-api","health":{"test":["CMD","true"]}}`, 1))
+	for _, id := range []string{"target", "current"} {
+		op, _, err := f.s.Admit(ctx, state.Admission{RequestID: id, ActorID: "seed", Kind: "deploy", App: "api", PublicRequest: json.RawMessage(`{}`)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.s.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: "api", Digest: image, Manifest: release}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	history, err := f.s.History(ctx, "api")
+	if err != nil || len(history) != 2 {
+		t.Fatalf("history %+v: %v", history, err)
+	}
+	const body = `{"app":"api","adopt":true,"request_id":"adopting-rollback"}`
+	if w := f.call(http.MethodPost, "/rollback", apAgentDeploy, body); w.Code != http.StatusForbidden {
+		t.Fatalf("deploy token: %d %s", w.Code, w.Body.String())
+	}
+	h := f.hold(http.MethodPost, "/rollback", apAgentAdmin, body)
+	var plan api.DeployPlan
+	if err := json.Unmarshal(h.Plan, &plan); err != nil || plan.App != "api" || plan.Image != image || plan.RollbackRelease != history[1].ID {
+		t.Fatalf("held plan %s: %v", h.Plan, err)
+	}
+	w := f.call(http.MethodPost, "/approvals/"+h.ID+"/approve", apAdminToken, "")
+	var accepted api.OperationAccepted
+	if w.Code != http.StatusAccepted || json.Unmarshal(w.Body.Bytes(), &accepted) != nil || accepted.OperationID == "" {
+		t.Fatalf("approval = %d %s", w.Code, w.Body.String())
+	}
+	drainApprovalController(t, f.ctrl)
+	if op, err := f.s.Operation(ctx, accepted.OperationID); err != nil || op.State != "succeeded" {
+		t.Fatalf("rollback %s: %q, error %v", op.State, op.Err, err)
+	}
+}
+
+// A held rollback that names no release chooses it again at approval, so a release recorded in between moves the target.
+// The plan names it, because the rest of the plan can read the same for both releases.
+func TestHeldRollbackIsRefusedAfterItsTargetMoved(t *testing.T) {
+	// A diff cuts a value after 60 characters, so two that differ later read the same.
+	long := strings.Repeat("x", 60)
+	env := func(last string) string {
+		return strings.Replace(apManifestSource, `"roles":{"web":{}}`, `"env":{"plain":{"UPSTREAM":"`+long+last+`"}},"roles":{"web":{"service":"existing-api","health":{"test":["CMD","true"]}}}`, 1)
+	}
+	job := func(command string) string {
+		m := strings.Replace(apManifestSource, `"web":{}`, `"web":{"service":"existing-api","health":{"test":["CMD","true"]}}`, 1)
+		return strings.TrimSuffix(m, "}") + `,"jobs":{"nightly":{"app":"api","role":"web","schedule":"0 3 * * *","command":["` + command + `"]}}}`
+	}
+	for _, tc := range []struct {
+		name, a, b, c string
+		adopt         bool
+	}{
+		{"adopting, jobs, C like B", job("one"), job("two"), job("two"), true},
+		{"adopting, jobs, C like A", job("one"), job("two"), job("one"), true},
+		{"adopting, long env value, C like B", env("one"), env("two"), env("two"), true},
+		{"adopting, long env value, C like A", env("one"), env("two"), env("one"), true},
+		{"ordinary, long env value, C like A", env("one"), env("two"), env("one"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newApprovalFixture(t, true, nil)
+			ctx := t.Context()
+			image := "ghcr.io/acme/api@sha256:" + strings.Repeat("a", 64)
+			spec, err := json.Marshal(map[string]any{
+				"Name": "existing-api",
+				"Mode": map[string]any{"Replicated": map[string]any{"Replicas": 1}},
+				"TaskTemplate": map[string]any{
+					"ContainerSpec": map[string]any{"Image": image, "Healthcheck": map[string]any{"Test": []any{"CMD", "true"}}},
+					"Networks":      []any{map[string]any{"Target": "net"}},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng := adoptPlanEngine{spec: spec}
+			f.ctrl.Engine = eng
+			f.ctrl.Hosts = hostOf(eng)
+			t.Cleanup(func() { drainApprovalController(t, f.ctrl) })
+			record := func(id, m string) int64 {
+				t.Helper()
+				op, _, err := f.s.Admit(ctx, state.Admission{RequestID: id, ActorID: "seed", Kind: "deploy", App: "api", PublicRequest: json.RawMessage(`{}`)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := f.s.Finish(ctx, op.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: "api", Digest: image, Manifest: json.RawMessage(m)}}); err != nil {
+					t.Fatal(err)
+				}
+				release, err := f.s.Applied(ctx, "api")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return release.ID
+			}
+			target := record("A", tc.a)
+			record("B", tc.b)
+			body, err := json.Marshal(api.DeployRequest{App: "api", Adopt: tc.adopt, RequestID: "held"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := f.hold(http.MethodPost, "/rollback", apAgentAdmin, string(body))
+			var plan api.DeployPlan
+			if err := json.Unmarshal(h.Plan, &plan); err != nil || plan.RollbackRelease != target {
+				t.Errorf("held plan %s: %v, want release %d", h.Plan, err, target)
+			}
+			record("C", tc.c)
+			w := f.call(http.MethodPost, "/approvals/"+h.ID+"/approve", apAdminToken, "")
+			if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "the plan changed since it was requested") {
+				t.Errorf("approval = %d %s", w.Code, w.Body.String())
+			}
+			if _, err := f.s.OperationForRequest(ctx, "held"); !errors.Is(err, sql.ErrNoRows) {
+				t.Errorf("refused approval admitted an operation: %v", err)
+			}
+		})
 	}
 }

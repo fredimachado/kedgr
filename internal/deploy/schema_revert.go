@@ -82,21 +82,9 @@ func (c *Controller) runSchemaRevert(ctx context.Context, op state.Operation, ac
 			return failedAt(stepRollbackRelease, reason.Fixed(reason.RollbackNoEarlierRelease))
 		}
 		resolved.Kind = "deploy"
-		if err = c.refuseStatefulDrop(ctx, resolved); err != nil {
-			c.recordPreflight(ctx, op.ID, "stateful designation", err)
-			return failedAt(stepRollbackStateful, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
-		}
-		// The rollback runs no command: the revert commands run from the migration's release, checked below.
-		if err = c.checkPlacement(ctx, resolved.Manifest, []string{resolved.App}, false); err != nil {
-			c.recordPreflight(ctx, op.ID, "placement", err)
-			return failedAt(stepRollbackPlacement, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
-		}
-		if err = c.checkRoleModes(ctx, resolved); err != nil {
-			c.recordPreflight(ctx, op.ID, "role mode", err)
-			if r := modeRefusal(err); !r.IsZero() {
-				return failedAt(stepRollbackMode, r)
-			}
-			return failedAt(stepRollbackMode, reason.Fixed(reason.DeployPreflightFailed))
+		if step, check, err := c.checkRevertRelease(ctx, resolved); err != nil {
+			c.recordPreflight(ctx, op.ID, check, err)
+			return failedAt(step, refusalOr(err, reason.Fixed(reason.DeployPreflightFailed)))
 		}
 	}
 	if err = c.checkCommandPlacement(ctx, sr.Prepared.Request.Manifest, sr.Prepared.Request.App); err != nil {
@@ -165,4 +153,20 @@ func (c *Controller) runRevert(ctx context.Context, opID string, sr schemaRevert
 		return before, after, errRevertMismatch
 	}
 	return before, after, nil
+}
+
+// checkRevertRelease checks the release a schema revert rolls back to, before anything changes. A refusal comes with its
+// step of the operation and the name of its preflight check.
+func (c *Controller) checkRevertRelease(ctx context.Context, req Request) (failureStep, string, error) {
+	if err := c.refuseStatefulDrop(ctx, req); err != nil {
+		return stepRollbackStateful, "stateful designation", err
+	}
+	// The rollback runs no command: the revert commands run from the migration's release, which the caller checks.
+	if err := c.checkPlacement(ctx, req.Manifest, []string{req.App}, false); err != nil {
+		return stepRollbackPlacement, "placement", err
+	}
+	if err := c.checkRoleModes(ctx, req); err != nil {
+		return stepRollbackMode, "role mode", err
+	}
+	return 0, "", nil
 }

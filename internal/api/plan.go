@@ -32,11 +32,14 @@ type DeployPlan struct {
 	Roles        []string             `json:"roles"`
 	Blockers     []string             `json:"blockers,omitempty"`
 	SchemaRevert *SchemaRevertSummary `json:"schema_revert,omitempty"`
-	Ingress      *IngressPlan         `json:"ingress,omitempty"`
-	Compose      *ComposePlan         `json:"compose,omitempty"`
-	Remove       *RemovePlan          `json:"remove,omitempty"`
-	Destroy      *DestroyPlan         `json:"destroy,omitempty"`
-	Restore      *RestorePlan         `json:"restore,omitempty"`
+	// RollbackRelease is the release a rollback returns to. An approval compares it, so it refuses a rollback whose target
+	// moved while it was held. A schema revert's plan names the release in SchemaRevert instead.
+	RollbackRelease int64        `json:"rollback_release,omitempty"`
+	Ingress         *IngressPlan `json:"ingress,omitempty"`
+	Compose         *ComposePlan `json:"compose,omitempty"`
+	Remove          *RemovePlan  `json:"remove,omitempty"`
+	Destroy         *DestroyPlan `json:"destroy,omitempty"`
+	Restore         *RestorePlan `json:"restore,omitempty"`
 	// Command is what an exec would run, so the person who approves it sees the command and not only the app.
 	Command []string `json:"command,omitempty"`
 	// Exec says where an exec runs: the Swarm service of the role, or the Compose project and service. The container itself
