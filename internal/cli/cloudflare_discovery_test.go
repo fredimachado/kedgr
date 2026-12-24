@@ -67,6 +67,10 @@ func discoveryCLIChange(t *testing.T, signedIn bool, change func(*http.Request, 
 	fake.Register(mux)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec := httptest.NewRecorder()
+		// The fake issues lower-case tokens; a test can store one with capitals.
+		if token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+			r.Header.Set("Authorization", "Bearer "+strings.ToLower(token))
+		}
 		mux.ServeHTTP(rec, r)
 		if change != nil && strings.HasPrefix(r.URL.Path, "/client/v4/") && rec.Code == 200 && json.Valid(rec.Body.Bytes()) {
 			var body map[string]any
@@ -431,5 +435,115 @@ func TestCloudflareZonesRefusesRepeatedZoneID(t *testing.T) {
 	}
 	if !sawA || !sawB {
 		t.Fatalf("expected zones_list for both accounts; calls=%v", fake.Calls())
+	}
+}
+
+// A member of a shared account chooses its name, and the provider could echo a credential in any displayed string.
+func TestCloudflareDiscoveryFiltersProviderText(t *testing.T) {
+	const hostile = "Acme\x1b]0;x\x07\nAccount"
+	var access, refresh string
+	fake, mem := discoveryCLIChange(t, true, func(r *http.Request, body map[string]any) {
+		rows, _ := body["result"].([]any)
+		for _, item := range rows {
+			row := item.(map[string]any)
+			switch {
+			case r.URL.Path == "/client/v4/zones":
+				if r.URL.Query().Get("account.id") == "account-a" {
+					row["id"] = access
+				}
+				row["name"] = access + ".example.com"
+				row["status"] = "active\x1b[2J " + access + " " + refresh
+			case row["id"] == "account-a":
+				row["name"] = hostile
+			case row["id"] == "account-b":
+				row["name"] = "Copy " + access + " " + refresh
+			}
+		}
+	})
+	raw, err := mem.Get(mem.key)
+	if err != nil {
+		t.Fatal("read test session")
+	}
+	var session map[string]any
+	if json.Unmarshal([]byte(raw), &session) != nil {
+		t.Fatal("decode test session")
+	}
+	// Capitals, because a zone name is lower-cased before it is shown.
+	for key, token := range map[string]*string{"a": &access, "r": &refresh} {
+		stored, _ := session[key].(string)
+		if !strings.HasPrefix(stored, "fake-") {
+			t.Fatal("unexpected test session")
+		}
+		*token = "FaKe-" + strings.TrimPrefix(stored, "fake-")
+		session[key] = *token
+	}
+	b, err := json.Marshal(session)
+	if err != nil || mem.Set(mem.key, string(b)) != nil {
+		t.Fatal("store test session")
+	}
+	fake.AddAccount(access, "Token account").AddZone("token.example.org")
+	scopes, _ := cfoauth.ProfileScopes("discovery")
+	// The login granted two accounts, so grant the third to the same session.
+	fake.Configure(cftest.OAuthConfig{ClientID: "000000000000000000000000000000d4", GrantID: "grant-cli", Scopes: scopes, Accounts: []string{"account-a", "account-b", access}})
+
+	run := func(t *testing.T, args ...string) string {
+		t.Helper()
+		code, out, errs := runCLI(append([]string{"cloudflare"}, args...)...)
+		if code != 0 || errs != "" {
+			t.Fatalf("exit=%d err=%q", code, errs)
+		}
+		for _, secret := range []string{access, refresh} {
+			if strings.Contains(strings.ToLower(out), strings.ToLower(secret)) {
+				t.Errorf("output holds a session token:\n%q", out)
+			}
+		}
+		if strings.ContainsAny(out, "\x1b\x07") {
+			t.Errorf("output holds a control character:\n%q", out)
+		}
+		return out
+	}
+
+	const accountLines = `Account  account-a  Acme\x1b]0;x\x07 Account` + "\n"
+	const copyLine = "Account  account-b  Copy [redacted] [redacted]\n"
+	for _, command := range []string{"accounts", "zones"} {
+		t.Run(command+" text", func(t *testing.T) {
+			out := run(t, command)
+			want := []string{"Account  [redacted]  Token account\n", accountLines, copyLine}
+			if command == "zones" {
+				const zoneEnd = `  [redacted].example.com  active\x1b[2J [redacted] [redacted]` + "\n"
+				// The zones still group under an account whose ID was hidden.
+				want = append(want, "Account  [redacted]  Token account\n  Zone   ", "  Zone   [redacted]"+zoneEnd)
+			}
+			for _, line := range want {
+				if !strings.Contains(out, line) {
+					t.Errorf("output lacks %q:\n%q", line, out)
+				}
+			}
+		})
+		t.Run(command+" json", func(t *testing.T) {
+			var got cloudflareZonesResult
+			if err := json.Unmarshal([]byte(run(t, command, "--json")), &got); err != nil {
+				t.Fatal(err)
+			}
+			// A script gets the name as it is, apart from the tokens.
+			want := []cloudflareDiscoveryAccount{{ID: "[redacted]", Name: "Token account"}, {ID: "account-a", Name: hostile}, {ID: "account-b", Name: "Copy [redacted] [redacted]"}}
+			if !slices.Equal(got.Accounts, want) {
+				t.Errorf("accounts=%q want %q", got.Accounts, want)
+			}
+			if command == "accounts" {
+				return
+			}
+			if len(got.Zones) != 3 {
+				t.Fatalf("zones=%q", got.Zones)
+			}
+			if got.Zones[0].AccountID != "[redacted]" || got.Zones[1].AccountID != "account-a" || got.Zones[1].ID != "[redacted]" {
+				t.Errorf("zone IDs=%q", got.Zones)
+			}
+			for _, z := range got.Zones {
+				if z.Name != "[redacted].example.com" || z.Status != "active\x1b[2J [redacted] [redacted]" {
+					t.Errorf("zone=%q", z)
+				}
+			}
+		})
 	}
 }
