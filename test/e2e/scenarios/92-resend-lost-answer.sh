@@ -63,9 +63,21 @@ PYSQL
     .Spec.Labels["kedgr.operation"] | select(type == "string" and length > 0)' <<<"$spec") || return 0
   if grep -Fxq -- "$generation" <<<"$owned"; then d service rm "$id" >/dev/null || return 1; fi
 }
+# Case F's pre_deploy command holds its deploy, and the environment's lock, until the scenario releases it. A case F that
+# failed before that cancels the deploy and waits for its end, which also removes the hook container.
+cancel_held_deploy() {
+  local op
+  [ -f "$RUN/state/state.db" ] || return 0
+  op=$(query "$RUN/state/state.db" "SELECT id FROM operations WHERE environment=? AND state='running'" "$ENVN") || return 1
+  [ -n "$op" ] || return 0
+  adm cancel "$op" >/dev/null || return 1
+  printf 'Authorization: Bearer %s\n' "$KEDGR_ADMIN_TOKEN" |
+    curl_local --fail --max-time 60 --header @- "http://$AGENT_LISTEN$PREFIX/$ENVN/operations/$op/events" >/dev/null
+}
 cleanup() {
   local status=$? pid
   trap - EXIT
+  cancel_held_deploy || status=1
   for pid in "${proxy_pids[@]}"; do kill "$pid" 2>/dev/null || :; done
   stop_agent2 || status=1
   cleanup_owned_services || status=1
@@ -395,20 +407,19 @@ def read_until(child, wanted, what):
         timer.cancel()
     raise AssertionError(f'{what}: the process ended after printing {seen!r}')
 
-def release(hook):
-    subprocess.run([*daemon, 'exec', hook, 'sh', '-c', 'mkfifo /tmp/go 2>/dev/null; echo go > /tmp/go'],
-                   env=docker_env, check=True, timeout=watchdog)
-
-hook, released = '', False
 try:
-    events = start([*daemon, 'events', '--since', str(int(time.time()) - 1), '--filter', 'event=start',
-                    '--filter', f'label=kedgr.environment={env}', '--filter', f'label=kedgr.project={project}',
-                    '--filter', 'label=kedgr.oneoff=pre_hook', '--format', '{{.ID}}'], env=docker_env)
+    since = time.time_ns()
+    events = start([*daemon, 'events', '--since', f'{since // 10**9}.{since % 10**9:09d}', '--filter', 'type=container',
+                    '--filter', 'event=start', '--filter', f'label=kedgr.environment={env}',
+                    '--filter', f'label=kedgr.project={project}', '--filter', 'label=kedgr.oneoff=pre_hook',
+                    '--format', '{{.Actor.ID}}'], env=docker_env)
     first = start([binary, 'deploy', '-e', env, '--config', admin, 'web', '--version', 'v1', '--manifest-dir', manifest],
                   stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    hook = read_until(events, bool, 'the pre_deploy container').strip()
-    # The watcher prints the operation's first event once it follows.
+    # The watcher prints the operation's first event once it follows. From here the deploy is admitted, so the scenario's
+    # cleanup finds it if a later step fails.
     read_until(first, lambda line: line == 'accepted', 'the first watcher')
+    hook = read_until(events, bool, 'the pre_deploy container').strip()
+    assert re.fullmatch('[0-9a-f]{64}', hook), f'the start event names the container {hook!r}'
     first.send_signal(signal.SIGINT)
     _, errors = first.communicate(timeout=watchdog)
     assert first.returncode == 130, f'the interrupted deploy exited {first.returncode}: {errors}'
@@ -420,21 +431,18 @@ try:
     follower = start([binary, 'follow', operation, '-e', env, '--config', reader], stderr=subprocess.PIPE)
     head = read_until(follower, lambda line: line == 'accepted', 'the follower')
     assert follower.poll() is None, 'the follower ended while the deploy was held'
-    release(hook)
-    released = True
+    # Detached: the hook's end also ends an attached exec, which can then report a kill.
+    subprocess.run([*daemon, 'exec', '-d', hook, 'sh', '-c', 'mkfifo /tmp/go 2>/dev/null; echo go > /tmp/go'],
+                   env=docker_env, check=True, timeout=watchdog)
     out, errors = follower.communicate(timeout=watchdog)
     out = head + out
     assert follower.returncode == 0, f'the follower exited {follower.returncode}: {out}{errors}'
     assert f'id: {operation}' in out and 'state: succeeded' in out, f'the follower printed: {out}'
     with open(id_file, 'w') as f: f.write(operation)
 finally:
-    try:
-        # A deploy still held would keep the environment's lock.
-        if hook and not released: release(hook)
-    finally:
-        for child in children:
-            if child.poll() is None: child.kill()
-            child.wait()
+    for child in children:
+        if child.poll() is None: child.kill()
+        child.wait()
 PY
 code=$?
 expect_code 'F: a read token follows the interrupted deploy to success' 0 "$code"
