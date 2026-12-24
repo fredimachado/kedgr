@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -107,9 +108,10 @@ func (s *containerStatus) decorate(ctx context.Context, sample any) {
 	}
 }
 
-// addReplicaUptime adds to each replica of app, the decoded JSON of a describe answer, the uptime of its container at
-// now. A value of another shape is left as it is.
-func addReplicaUptime(app any, now time.Time) {
+// describeReplicas readies each replica of app, the decoded JSON of a describe answer, for text: it adds the uptime of its
+// container at now, and shows its task restarts as one value, or not at all when there are none. A value of another shape
+// is left as it is.
+func describeReplicas(app any, now time.Time) {
 	obj, ok := app.(map[string]any)
 	if !ok {
 		return
@@ -120,6 +122,7 @@ func addReplicaUptime(app any, now time.Time) {
 	}
 	replicasKey := api.JSONField[api.Role]("Replicas")
 	startedAtKey := api.JSONField[api.Replica]("StartedAt")
+	taskRestartsKey := api.JSONField[api.Replica]("TaskRestarts")
 	for _, roleItem := range roles {
 		role, ok := roleItem.(map[string]any)
 		if !ok {
@@ -134,6 +137,13 @@ func addReplicaUptime(app any, now time.Time) {
 			if !ok {
 				continue
 			}
+			if n, ok := taskRestarts(rep[taskRestartsKey]); ok {
+				if n.Count > 0 {
+					rep[taskRestartsKey] = n.String()
+				} else {
+					delete(rep, taskRestartsKey)
+				}
+			}
 			raw, ok := rep[startedAtKey].(string)
 			if !ok || raw == "" {
 				continue
@@ -147,4 +157,13 @@ func addReplicaUptime(app any, now time.Time) {
 			}
 		}
 	}
+}
+
+// taskRestarts decodes v, a replica's decoded task restarts. ok is false when v is not one.
+func taskRestarts(v any) (n api.TaskRestarts, ok bool) {
+	if _, object := v.(map[string]any); !object {
+		return n, false
+	}
+	b, err := json.Marshal(v)
+	return n, err == nil && json.Unmarshal(b, &n) == nil
 }

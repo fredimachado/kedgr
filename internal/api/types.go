@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"strconv"
 	"time"
 )
 
@@ -102,6 +103,23 @@ type Replica struct {
 	// StartedAt is when the replica's container began its current run, as Docker reports it. Nil when no container was
 	// inspected, when the container is not running, and from an agent that does not report it.
 	StartedAt *time.Time `json:"started_at,omitempty"`
+	// TaskRestarts counts the earlier Swarm tasks of this replica's slot, among those Swarm still lists, that ended by
+	// themselves since the last deploy or restart. Nil for a Compose replica and from an agent that does not report it.
+	TaskRestarts *TaskRestarts `json:"task_restarts,omitempty"`
+}
+
+// TaskRestarts is how many earlier tasks of one Swarm slot ended by themselves.
+type TaskRestarts struct {
+	Count   int  `json:"count"`
+	AtLeast bool `json:"at_least,omitempty"` // Swarm keeps no more tasks, so there may have been more
+}
+
+// String is the count as it is shown: "3", or "4+" when there may have been more.
+func (t TaskRestarts) String() string {
+	if t.AtLeast {
+		return strconv.Itoa(t.Count) + "+"
+	}
+	return strconv.Itoa(t.Count)
 }
 
 // FinishedOneShot reports whether r is a Compose container that exited with code 0: a one-shot that finished. Neither a

@@ -165,3 +165,51 @@ func TestAppsReadsLocallyFirstWhenAServerStalls(t *testing.T) {
 		}
 	})
 }
+
+// The history limit only decides whether a count shows "+", so an /info that stalls on it leaves the caller the time to
+// read the containers.
+func TestAppsReadsDetailsWhenTheHistoryLimitStalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := appsCluster()
+		d.bodies["/v1.44/tasks"] = `[{"ID":"T1","ServiceID":"web-id","NodeID":"n1","Slot":1,"DesiredState":"running","Status":{"State":"running","ContainerStatus":{"ContainerID":"c1"}}},` +
+			`{"ID":"T0","ServiceID":"web-id","NodeID":"n1","Slot":1,"DesiredState":"shutdown","Status":{"State":"failed"}}]`
+		stalled := false
+		e := fakeEngine(func(r *http.Request) (*http.Response, error) {
+			if stalled && r.URL.Path == "/v1.44/info" {
+				<-r.Context().Done()
+			}
+			if err := r.Context().Err(); err != nil {
+				return nil, err
+			}
+			if body, ok := d.bodies[r.URL.Path]; ok {
+				return response(200, body), nil
+			}
+			return response(404, `{}`), nil
+		})
+		// The agent keeps its node's ID from the first /info that answered.
+		if _, err := e.Hosts().RefreshAgentNode(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		stalled = true
+		ctx, cancel := context.WithTimeout(t.Context(), callerBudget)
+		defer cancel()
+		apps, err := e.Apps(ctx)
+		if err != nil {
+			t.Fatalf("Apps: %v, want the apps", err)
+		}
+		if ctx.Err() != nil {
+			t.Fatal("Apps used up the caller's whole budget")
+		}
+		if got, want := appsReplicas(apps), map[string]string{"web/T1": "agent healthy 1", "shop/k1": "agent none 0"}; !maps.Equal(got, want) {
+			t.Fatalf("replicas %v\nwant %v", got, want)
+		}
+		for _, a := range apps {
+			if a.Ref.Name != "web" {
+				continue
+			}
+			if n := a.Roles[0].Replicas[0].TaskRestarts; n == nil || n.String() != "1+" {
+				t.Fatalf("task restarts %v, want 1+", n)
+			}
+		}
+	})
+}
