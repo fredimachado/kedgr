@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+	"unicode/utf8"
 )
 
 // CheckState is the stored state of one monitored check. State is ok, warning, critical or unknown, and Since is when
@@ -44,11 +45,11 @@ var checkStates = map[string]bool{"ok": true, "warning": true, "critical": true,
 // bytes.
 var errInvalidDeliveredKeys = errors.New("invalid stored delivered keys")
 
-// distinctKeys reports whether keys are all non-empty and distinct, as both delivered and accepted keys must be.
+// distinctKeys reports whether keys are all non-empty, valid UTF-8, and distinct, as both delivered and accepted keys must be.
 func distinctKeys(keys []string) bool {
 	seen := make(map[string]bool, len(keys))
 	for _, k := range keys {
-		if k == "" || seen[k] {
+		if k == "" || !utf8.ValidString(k) || seen[k] {
 			return false
 		}
 		seen[k] = true
@@ -67,6 +68,9 @@ func encodeDeliveredKeys(keys []string) (string, error) {
 
 // decodeDeliveredKeys reads what encodeDeliveredKeys stored, nil for none.
 func decodeDeliveredKeys(stored string) ([]string, error) {
+	if !utf8.ValidString(stored) {
+		return nil, errInvalidDeliveredKeys
+	}
 	var keys *[]string
 	if json.Unmarshal([]byte(stored), &keys) != nil || keys == nil || !distinctKeys(*keys) {
 		return nil, errInvalidDeliveredKeys

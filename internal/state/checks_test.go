@@ -290,7 +290,11 @@ func TestCheckDeliveredKeysRoundTrip(t *testing.T) {
 			t.Fatalf("stored delivered keys for %#v = %q, error %v, want []", empty, stored, err)
 		}
 	}
-	for name, keys := range map[string][]string{"empty key": {"a", ""}, "repeated key": {"a", "a"}} {
+	for name, keys := range map[string][]string{
+		"empty key":     {"a", ""},
+		"repeated key":  {"a", "a"},
+		"invalid UTF-8": {"a\xff"},
+	} {
 		c.DeliveredKeys = keys
 		if err := reopened.PutCheck(ctx, c); err == nil {
 			t.Errorf("%s: PutCheck accepted %q", name, keys)
@@ -298,6 +302,13 @@ func TestCheckDeliveredKeysRoundTrip(t *testing.T) {
 	}
 	if got := read(reopened); got != nil {
 		t.Fatalf("refused writes changed the delivered keys to %q", got)
+	}
+	c.DeliveredKeys = []string{"café", "a\uFFFD"}
+	if err := reopened.PutCheck(ctx, c); err != nil {
+		t.Fatalf("valid UTF-8 keys: PutCheck %v", err)
+	}
+	if got := read(reopened); !slices.Equal(got, c.DeliveredKeys) {
+		t.Fatalf("valid UTF-8 keys round trip = %q, want %q", got, c.DeliveredKeys)
 	}
 }
 
@@ -309,15 +320,16 @@ func TestCheckDeliveredKeysRejectMalformedStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, stored := range map[string]string{
-		"not JSON":     `marker`,
-		"null":         `null`,
-		"object":       `{"marker":1}`,
-		"number entry": `["marker",1]`,
-		"null entry":   `["marker",null]`,
-		"empty entry":  `["marker",""]`,
-		"repeated":     `["marker","marker"]`,
-		"trailing":     `["marker"] marker`,
-		"empty text":   ``,
+		"not JSON":      `marker`,
+		"null":          `null`,
+		"object":        `{"marker":1}`,
+		"number entry":  `["marker",1]`,
+		"null entry":    `["marker",null]`,
+		"empty entry":   `["marker",""]`,
+		"repeated":      `["marker","marker"]`,
+		"trailing":      `["marker"] marker`,
+		"empty text":    ``,
+		"invalid UTF-8": string([]byte(`["marker` + "\xff" + `"]`)),
 	} {
 		if _, err := s.db.ExecContext(ctx, `UPDATE checks SET delivered_keys=?`, stored); err != nil {
 			t.Fatal(err)

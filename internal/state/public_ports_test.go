@@ -99,7 +99,11 @@ func TestAcceptedPublicPortsReplaceAndClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantAccepted(t, s, b, c)
-	for name, keys := range map[string][]string{"empty key": {a, ""}, "repeated key": {a, a}} {
+	for name, keys := range map[string][]string{
+		"empty key":     {a, ""},
+		"repeated key":  {a, a},
+		"invalid UTF-8": {a + "\xff"},
+	} {
 		if err := s.ReplaceAcceptedPublicPorts(ctx, keys); err == nil {
 			t.Errorf("%s: ReplaceAcceptedPublicPorts accepted %q", name, keys)
 		}
@@ -112,6 +116,10 @@ func TestAcceptedPublicPortsReplaceAndClear(t *testing.T) {
 	wantAccepted(t, s)
 	s = reopenStore(t, s, dir, key)
 	wantAccepted(t, s)
+	if err := s.ReplaceAcceptedPublicPorts(ctx, []string{"café", "port\uFFFD"}); err != nil {
+		t.Fatalf("valid UTF-8 accepted keys: %v", err)
+	}
+	wantAccepted(t, s, "café", "port\uFFFD")
 }
 
 // A replacement that fails after deleting the old set leaves the old set in place.
