@@ -231,6 +231,8 @@ type tracker struct {
 	last     time.Time // when the last run started
 	failedAt time.Time // when the last alert attempt failed; zero after one succeeds
 	logged   string    // the last message logged for this check
+	// recovered is the ok state the check left after the latest delivered alert, for a recovery no channel has taken.
+	recovered state.CheckState
 }
 
 // Run rebuilds the checks when due, starts each check that is due, and returns once ctx is done and every run has ended.
@@ -475,6 +477,11 @@ func (m *Monitor) apply(ctx context.Context, t *tracker, res Result, now time.Ti
 	if next.State != prev.State {
 		next.Since = now
 	}
+	// The first ok state left after the latest alert is the one a channel is still to hear of: any later one followed a
+	// failure that reached nobody.
+	if prev.State == OK && next.State != OK && !t.recovered.Since.After(prev.Notified) {
+		t.recovered = prev
+	}
 	switch {
 	case next.State == Warning || next.State == Critical:
 		if next.Incident.State == "" {
@@ -519,8 +526,9 @@ func (m *Monitor) apply(ctx context.Context, t *tracker, res Result, now time.Ti
 
 // notify sends the alert that the stored state calls for, or a reminder while a notified check keeps failing. Findings
 // that apply found new during a delivered incident get their own alert at once, whatever the reminder setting, and a
-// reminder due on the same run follows it. A failed send is retried on a later run, but no sooner than retryAfter after
-// the failure. The notified state is recorded only once the send succeeds.
+// reminder due on the same run follows it. A recovery that no channel took goes before the alert of a newer failure. A
+// failed send is retried on a later run, but no sooner than retryAfter after the failure. The notified state is recorded
+// only once the send succeeds.
 func (m *Monitor) notify(ctx context.Context, t *tracker, now time.Time, changes findingChange) {
 	if m.Notifier == nil {
 		m.discardSummary(ctx, t)
@@ -528,6 +536,7 @@ func (m *Monitor) notify(ctx context.Context, t *tracker, now time.Time, changes
 	}
 	m.mu.Lock()
 	cur := t.cur
+	recovered := t.recovered
 	failedAt := t.failedAt
 	m.mu.Unlock()
 	failing := cur.State == Warning || cur.State == Critical
@@ -535,9 +544,11 @@ func (m *Monitor) notify(ctx context.Context, t *tracker, now time.Time, changes
 	newFindings := failing && cur.Incident.Delivered && !liveFailure && len(changes.added) > 0
 	pendingSummary := cur.Summary.Count > 0
 	sendSummary := pendingSummary && cur.State == OK
+	toldFailing := cur.NotifiedState == Warning || cur.NotifiedState == Critical
+	// An incident that began after the latest alert, and reached nobody, follows a recovery that no channel took.
+	owed := failing && !cur.Incident.Delivered && toldFailing && cur.Notified.Before(cur.Incident.Started)
 	// A failure notified after the summarized incident still needs its own recovery.
-	recovery := cur.State == OK && (cur.NotifiedState == Warning || cur.NotifiedState == Critical) &&
-		(!sendSummary || cur.Notified.After(cur.Summary.Ended))
+	recovery := owed || cur.State == OK && toldFailing && (!sendSummary || cur.Notified.After(cur.Summary.Ended))
 	alert := liveFailure || sendSummary || recovery
 	if !alert && !failing && !pendingSummary {
 		return
@@ -562,7 +573,7 @@ func (m *Monitor) notify(ctx context.Context, t *tracker, now time.Time, changes
 		return
 	}
 	if err != nil {
-		m.alertFailed(t, now, err.Error())
+		m.alertFailed(t, err.Error())
 		return
 	}
 	reminding := !alert
@@ -573,6 +584,18 @@ func (m *Monitor) notify(ctx context.Context, t *tracker, now time.Time, changes
 	}
 	if sendSummary {
 		if !m.sendAlert(nctx, t, n, delivery{alert: m.alertOf(t.name, cur, true, false), kind: summaryDelivery}, now) || !recovery {
+			return
+		}
+		renew()
+	}
+	if owed {
+		// A restart since the failure was stored loses the recovery. The incident's start is the latest the check can
+		// have been ok.
+		if !recovered.Since.After(cur.Notified) {
+			recovered = state.CheckState{State: OK, Since: cur.Incident.Started}
+		}
+		// The failure waits, so that both go out in this order.
+		if !m.sendAlert(nctx, t, n, delivery{alert: m.alertOf(t.name, recovered, false, false), kind: recoveryDelivery}, now) {
 			return
 		}
 		renew()
@@ -618,7 +641,7 @@ func (m *Monitor) sendAlert(ctx context.Context, t *tracker, n Notifier, d deliv
 	var partial *DeliveryError
 	err := n.Notify(ctx, d.alert)
 	if err != nil && !errors.As(err, &partial) {
-		m.alertFailed(t, now, err.Error())
+		m.alertFailed(t, err.Error())
 		return false
 	}
 	m.mu.Lock()
@@ -686,9 +709,10 @@ func (m *Monitor) storeCheck(ctx context.Context, t *tracker) error {
 }
 
 // alertFailed records that an alert could not be sent, so the next attempt waits retryAfter.
-func (m *Monitor) alertFailed(t *tracker, now time.Time, reason string) {
+func (m *Monitor) alertFailed(t *tracker, reason string) {
+	at := m.now() // an earlier send of the same run may have taken a while
 	m.mu.Lock()
-	t.failedAt = now
+	t.failedAt = at
 	m.mu.Unlock()
 	m.logOnce(t, "alert not sent for "+t.name+": "+reason)
 }

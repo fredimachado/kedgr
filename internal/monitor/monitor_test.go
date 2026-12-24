@@ -635,6 +635,10 @@ func TestPendingSummaryAndRecovery(t *testing.T) {
 						}
 					}
 					err := r.notifier.Notify(ctx, a)
+					// The recovery's backoff counts from its own failure, not from before this send.
+					if a.Text == summary && scenario == "recovery rejected once" {
+						r.now = r.now.Add(10 * time.Second)
+					}
 					if err == nil && a.Text == recovery && scenario == "recovery partially delivered" {
 						return &DeliveryError{Err: ErrWebhookUnavailable, Delivered: 1}
 					}
@@ -694,6 +698,172 @@ func TestPendingSummaryAndRecovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A recovery that no channel took goes out before a newer failure of the same check.
+func TestRefusedRecoveryBeforeANewerFailure(t *testing.T) {
+	const (
+		failed    = "🔴 demo/lab probe:site: HTTP 503"
+		recovered = "✅ demo/lab probe:site recovered"
+		again     = "🔴 demo/lab probe:site: HTTP 502"
+	)
+	// refused alerts a failure and has its recovery refused. It returns when the check recovered.
+	refused := func(t *testing.T) (*rig, *scripted, time.Time) {
+		t.Helper()
+		r := newRig(t, openStore(t))
+		c := &scripted{name: "probe:site", interval: time.Second, failures: 1}
+		r.checks = []Check{c}
+		c.set(Critical, "HTTP 503")
+		r.step(0)
+		r.notifier.down = true
+		c.set(OK, "HTTP 200")
+		r.step(time.Second)
+		r.notifier.down = false
+		return r, c, r.now
+	}
+	// expectBoth checks that the refused recovery and then the newer failure were each sent once after the first alert.
+	expectBoth := func(t *testing.T, r *rig, detail string, since time.Time) {
+		t.Helper()
+		expectMessages(t, r.notifier.messages(), failed, recovered, again)
+		if got := r.notifier.alerts[1]; got.State != OK || got.Detail != detail || !got.Since.Equal(since) {
+			t.Fatalf("recovery = %s %q since %s, want ok %q since %s", got.State, got.Detail, got.Since, detail, since)
+		}
+		r.step(time.Minute)
+		expectMessages(t, r.notifier.messages(), failed, recovered, again)
+	}
+
+	t.Run("new failure during the backoff", func(t *testing.T) {
+		r, c, recoveredAt := refused(t)
+		c.set(Critical, "HTTP 502")
+		r.step(time.Second)
+		r.step(28 * time.Second)
+		expectMessages(t, r.notifier.messages(), failed)
+		r.step(time.Second)
+		expectBoth(t, r, "HTTP 200", recoveredAt)
+	})
+
+	t.Run("restart before the new failure", func(t *testing.T) {
+		r, c, recoveredAt := refused(t)
+		r.attach()
+		c.set(Critical, "HTTP 502")
+		r.step(time.Second)
+		expectBoth(t, r, "HTTP 200", recoveredAt)
+	})
+
+	// The stored failure no longer says when the check recovered: the recovery carries the latest time it can have been.
+	t.Run("restart after the new failure", func(t *testing.T) {
+		r, c, _ := refused(t)
+		c.set(Critical, "HTTP 502")
+		r.step(time.Second)
+		startedAt := r.now
+		r.attach()
+		r.step(time.Second)
+		expectBoth(t, r, "", startedAt)
+	})
+
+	t.Run("unknown before the new failure", func(t *testing.T) {
+		r, c, recoveredAt := refused(t)
+		c.set(Unknown, "probe helper unavailable")
+		r.step(time.Second)
+		c.set(Critical, "HTTP 502")
+		r.step(time.Second)
+		r.step(28 * time.Second)
+		expectBoth(t, r, "HTTP 200", recoveredAt)
+	})
+
+	t.Run("recovery refused again", func(t *testing.T) {
+		r, c, _ := refused(t)
+		c.set(Critical, "HTTP 502")
+		r.step(time.Second)
+		var attempts []string
+		r.m.Notifier = func(context.Context) (Notifier, time.Duration, error) {
+			return notifierFunc(func(ctx context.Context, a Alert) error {
+				attempts = append(attempts, a.Text)
+				if len(attempts) == 1 {
+					return ErrWebhookUnavailable
+				}
+				return r.notifier.Notify(ctx, a)
+			}), 0, nil
+		}
+		r.step(29 * time.Second)
+		expectMessages(t, attempts, recovered)
+		r.step(29 * time.Second)
+		expectMessages(t, attempts, recovered)
+		r.step(time.Second)
+		expectMessages(t, attempts, recovered, recovered, again)
+	})
+
+	t.Run("only the refused failure is retried", func(t *testing.T) {
+		r, c, _ := refused(t)
+		c.set(Critical, "HTTP 502")
+		r.step(time.Second)
+		var attempts []string
+		r.m.Notifier = func(context.Context) (Notifier, time.Duration, error) {
+			return notifierFunc(func(ctx context.Context, a Alert) error {
+				attempts = append(attempts, a.Text)
+				err := r.notifier.Notify(ctx, a)
+				if a.Text == recovered {
+					r.now = r.now.Add(10 * time.Second)
+					r.notifier.down = true
+				}
+				return err
+			}), 0, nil
+		}
+		r.step(29 * time.Second)
+		expectMessages(t, attempts, recovered, again)
+		r.notifier.down = false
+		r.step(29 * time.Second)
+		expectMessages(t, attempts, recovered, again)
+		r.step(time.Second)
+		expectMessages(t, attempts, recovered, again, again)
+		expectMessages(t, r.notifier.messages(), failed, recovered, again)
+	})
+
+	// Nobody heard of the newer failure and it is over: the summary of it is the one thing left to tell.
+	t.Run("recovered again before anything was sent", func(t *testing.T) {
+		const summary = "✅ demo/lab probe:site was critical from 2026-11-16T10:00:02Z to 2026-11-16T10:00:03Z"
+		r, c, _ := refused(t)
+		c.set(Critical, "HTTP 502")
+		r.step(time.Second)
+		c.set(OK, "HTTP 200")
+		r.step(time.Second)
+		r.step(28 * time.Second)
+		expectMessages(t, r.notifier.messages(), failed, summary)
+		r.step(time.Minute)
+		expectMessages(t, r.notifier.messages(), failed, summary)
+	})
+
+	// The summary of the incident in between waits, as any summary does, until the check is ok.
+	t.Run("pending summary of an incident in between", func(t *testing.T) {
+		const summary = "✅ demo/lab probe:site was critical from 2026-11-16T10:00:02Z to 2026-11-16T10:00:03Z"
+		r, c, recoveredAt := refused(t)
+		c.set(Critical, "HTTP 502")
+		r.step(time.Second)
+		c.set(OK, "HTTP 200")
+		r.step(time.Second)
+		c.set(Critical, "HTTP 502")
+		r.step(time.Second)
+		r.step(27 * time.Second)
+		expectBoth(t, r, "HTTP 200", recoveredAt)
+		c.set(OK, "HTTP 200")
+		r.step(time.Second)
+		expectMessages(t, r.notifier.messages(), failed, recovered, again, summary, recovered)
+	})
+
+	t.Run("refused escalation", func(t *testing.T) {
+		const warned = "🟠 demo/lab probe:site: HTTP 429"
+		r := newRig(t, openStore(t))
+		c := &scripted{name: "probe:site", interval: time.Second, failures: 1}
+		r.checks = []Check{c}
+		c.set(Warning, "HTTP 429")
+		r.step(0)
+		r.notifier.down = true
+		c.set(Critical, "HTTP 503")
+		r.step(time.Second)
+		r.notifier.down = false
+		r.step(30 * time.Second)
+		expectMessages(t, r.notifier.messages(), warned, failed)
+	})
 }
 
 func TestAcceptedSummaryStaysClearedAfterShutdown(t *testing.T) {
