@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -31,8 +32,8 @@ func withholdingNode(release <-chan struct{}, held chan<- string) http.Handler {
 }
 
 // A registered server's node that accepts a streamed or upgraded request and never answers it does not hold the agent: an
-// exec session's start, an attach and a log stream each fail with a fixed text once remoteHeaderTimeout has passed, even
-// on a context that is never cancelled.
+// exec session's start, an attach, a log stream and a live event feed each fail with a fixed text once remoteHeaderTimeout
+// has passed, even on a context that is never cancelled.
 func TestRemoteStreamsBoundTheWaitForAnAnswer(t *testing.T) {
 	for name, open := range map[string]func(ctx context.Context, h *daemon) error{
 		"exec start": func(ctx context.Context, h *daemon) error {
@@ -49,6 +50,10 @@ func TestRemoteStreamsBoundTheWaitForAnAnswer(t *testing.T) {
 		},
 		"log stream": func(ctx context.Context, h *daemon) error {
 			_, _, err := h.Open(ctx, "c1", logs.OpenOptions{Follow: true})
+			return err
+		},
+		"live events": func(ctx context.Context, h *daemon) error {
+			_, err := h.Events(ctx, time.Time{}, EventFilter{})
 			return err
 		},
 	} {
@@ -118,7 +123,7 @@ func TestRemoteStreamThatEndsAtOnceIsEmpty(t *testing.T) {
 }
 
 // The bound covers only the wait for the node's answer: an attach the node answers at once stays open past it, and a log
-// stream whose headers came at once keeps streaming.
+// stream or a live event feed whose headers came at once keeps streaming.
 func TestRemoteStreamsOutliveTheBoundOnceAnswered(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newPipeListener()
@@ -131,6 +136,12 @@ func TestRemoteStreamsOutliveTheBoundOnceAnswered(t *testing.T) {
 				w.(http.Flusher).Flush()
 				<-time.After(2 * remoteHeaderTimeout)
 				io.WriteString(w, "late line\n") //nolint:errcheck // The agent's read determines the result.
+				return
+			}
+			if r.URL.Path == "/v1.44/events" {
+				w.(http.Flusher).Flush()
+				<-time.After(2 * remoteHeaderTimeout)
+				io.WriteString(w, dieLine) //nolint:errcheck // The agent's read determines the result.
 				return
 			}
 			conn, rw, err := w.(http.Hijacker).Hijack()
@@ -163,5 +174,71 @@ func TestRemoteStreamsOutliveTheBoundOnceAnswered(t *testing.T) {
 		if b, err := io.ReadAll(r); err != nil || string(b) != "late line\n" {
 			t.Errorf("log stream read %q, %v; want the line sent after the bound", b, err)
 		}
+		feed, err := h.Events(ctx, time.Time{}, EventFilter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer feed.Close() //nolint:errcheck // The read determines the result.
+		if ev, err := feed.Next(); err != nil || ev.Action != "die" || ev.ID != "c1" {
+			t.Errorf("event feed read %+v, %v; want the event sent after the bound", ev, err)
+		}
 	})
+}
+
+// logs.Tail and logs.Follow wait for their readers, so a canceled read of a daemon that stops answering ends at once, at each
+// request a log stream needs and in its body, for the agent's own daemon and for a registered server's.
+func TestCanceledLogReadsEndAtOnce(t *testing.T) {
+	hosts := map[string]func(dial dialFunc) *daemon{
+		"own":    func(dial dialFunc) *daemon { return newTestEngine(dial).daemon },
+		"remote": func(dial dialFunc) *daemon { return newRemoteHost(Remote{NodeID: "n2", Token: nodeToken}, dial) },
+	}
+	for name, host := range hosts {
+		for _, stage := range []string{"connect", "inspect", "headers", "body"} {
+			t.Run(name+"/"+stage, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					l := newPipeListener()
+					release := make(chan struct{})
+					if stage != "connect" {
+						serveOn(t, l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							inspect := r.URL.Path == "/v1.44/containers/c1/json"
+							if inspect && stage != "inspect" {
+								io.WriteString(w, `{"Id":"c1","Config":{"Tty":false}}`) //nolint:errcheck // The client's decode determines the result.
+								return
+							}
+							if stage == "body" {
+								w.(http.Flusher).Flush()
+							}
+							<-release
+						}))
+					}
+					t.Cleanup(func() { close(release) })
+					h := host(l.connect)
+					t.Cleanup(h.http.CloseIdleConnections)
+					ids := []logs.Identity{{ContainerID: "c1"}}
+					for call, read := range map[string]func(context.Context) error{
+						"Tail": func(ctx context.Context) error {
+							_, err := logs.Tail(ctx, h, ids, logs.Options{Tail: 1})
+							return err
+						},
+						"Follow": func(ctx context.Context) error {
+							return logs.Follow(ctx, h, ids, logs.Options{Tail: 1}, func(logs.Record) error { return nil })
+						},
+					} {
+						ctx, cancel := context.WithCancel(t.Context())
+						done := make(chan error, 1)
+						go func() { done <- read(ctx) }()
+						synctest.Wait()
+						canceled := time.Now()
+						cancel()
+						if err := <-done; !errors.Is(err, context.Canceled) {
+							t.Errorf("%s: %v, want the cancel", call, err)
+						}
+						if waited := time.Since(canceled); waited != 0 {
+							t.Errorf("%s ended %v after the cancel", call, waited)
+						}
+					}
+				})
+			})
+		}
+	}
 }

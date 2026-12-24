@@ -77,12 +77,13 @@ func dockerVersionsResult(names map[string]string, nodes []engine.Node) monitor.
 	return monitor.Result{State: monitor.OK, Detail: fmt.Sprintf("Docker %s on %d %s", version, n, noun)}
 }
 
-// dockerVersionsCheckOf is the cluster monitor check that compares Docker versions across ready Swarm nodes.
-func dockerVersionsCheckOf(cl engine.Cluster, host engine.Host, agentServer string) monitor.Check {
+// dockerVersionsCheckOf is the cluster monitor check that compares Docker versions across ready Swarm nodes. It needs the
+// agent's own node ID anew for each run, so its read is also the one that refreshes the ID hs keeps for every other lookup.
+func dockerVersionsCheckOf(cl engine.Cluster, hs *engine.Hosts) monitor.Check {
 	return monitor.NewFunc(dockerVersionsCheck, serverCheckInterval, serverCheckFailures, func(ctx context.Context) monitor.Result {
 		dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		agentNode, err := host.NodeID(dctx)
+		agentNode, err := hs.RefreshAgentNode(dctx)
 		if err != nil || agentNode == "" {
 			return monitor.Result{State: monitor.Unknown, Detail: "Swarm node list unavailable"}
 		}
@@ -90,7 +91,7 @@ func dockerVersionsCheckOf(cl engine.Cluster, host engine.Host, agentServer stri
 		if err != nil {
 			return monitor.Result{State: monitor.Unknown, Detail: "Swarm node list unavailable"}
 		}
-		return dockerVersionsResult(engine.ServerNames(agentNode, agentServer, nodes), nodes)
+		return dockerVersionsResult(engine.ServerNames(agentNode, hs.AgentServer(), nodes), nodes)
 	})
 }
 

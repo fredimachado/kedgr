@@ -38,8 +38,8 @@ type EventStream interface {
 }
 
 // Events opens Docker's event feed. since, when set, asks Docker to replay the events from that time first. It returns once
-// Docker has accepted the request. The stream has no timeout of its own: it lasts until ctx ends, Close is called, or the
-// connection drops.
+// Docker has accepted the request, which a registered server's node must do within remoteHeaderTimeout. The stream has no
+// timeout of its own: it lasts until ctx ends, Close is called, or the connection drops.
 func (e *daemon) Events(ctx context.Context, since time.Time, f EventFilter) (EventStream, error) {
 	filters := map[string][]string{}
 	if len(f.Types) > 0 {
@@ -106,12 +106,15 @@ func (e *client) openEvents(ctx context.Context, since, until time.Time, filters
 		return nil, err
 	}
 	client := e.http
-	if until.IsZero() {
-		// A live feed shares the transport without the timeout used for finite requests.
-		client = e.untimed()
+	live := until.IsZero()
+	if live {
+		client = e.streaming()
 	}
 	resp, err := doDocker(client, req)
 	if err != nil {
+		if live && e.noAnswer(ctx, err) {
+			return nil, &remoteError{message: errNoAnswer.Error(), cause: errNoAnswer}
+		}
 		return nil, e.transportError(ctx, err)
 	}
 	if resp.StatusCode != http.StatusOK {

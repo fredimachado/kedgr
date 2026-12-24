@@ -137,7 +137,7 @@ type Hosts struct {
 	remotes map[string]*daemon
 	// nodes lists the cluster's nodes, which ServerOf names. Assemble sets it; without it only the agent's node has a server.
 	nodes func(context.Context) ([]Node, error)
-	// agentNode caches the Swarm node ID of the agent's server, as its host reports it, once it has been read.
+	// agentNode caches the Swarm node ID of the agent's server, as its host last reported it, once it has been read.
 	mu        sync.Mutex
 	agentNode string
 }
@@ -461,7 +461,8 @@ func (r *Resolver) appServers(ctx context.Context) ([]string, error) {
 }
 
 // agentNodeID is the Swarm node ID of the agent's server. It is read from the agent's host the first time it is needed and
-// kept; a failed read is not kept, because hs lives as long as the agent. A Resolver keeps it for its one request.
+// kept, so that a slow or failing Docker of the agent makes no other server look bad; a failed read is not kept, because hs
+// lives as long as the agent. RefreshAgentNode replaces it. A Resolver keeps it for its one request.
 func (hs *Hosts) agentNodeID(ctx context.Context) (string, error) {
 	hs.mu.Lock()
 	id := hs.agentNode
@@ -471,6 +472,20 @@ func (hs *Hosts) agentNodeID(ctx context.Context) (string, error) {
 	}
 	id, err := hs.byName[hs.agent].NodeID(ctx)
 	if err != nil {
+		return "", err
+	}
+	hs.mu.Lock()
+	hs.agentNode = id
+	hs.mu.Unlock()
+	return id, nil
+}
+
+// RefreshAgentNode reads the Swarm node ID of the agent's server from its host and returns that answer. The ID replaces the
+// kept one, because a server that leaves the swarm and joins it again has another; a failed read or an empty ID leaves the
+// kept one as it is. No lookup waits for the read.
+func (hs *Hosts) RefreshAgentNode(ctx context.Context) (string, error) {
+	id, err := hs.byName[hs.agent].NodeID(ctx)
+	if err != nil || id == "" {
 		return "", err
 	}
 	hs.mu.Lock()

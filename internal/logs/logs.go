@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -51,6 +52,9 @@ type Options struct {
 	Since time.Time
 	Grep  *regexp.Regexp
 }
+
+// Source opens the log stream of a container. Tail and Follow wait for every call they make, so Open returns soon after its
+// context ends, and Close ends a Read that waits.
 type Source interface {
 	Open(context.Context, string, OpenOptions) (io.ReadCloser, bool, error)
 }
@@ -112,10 +116,13 @@ func readAll(ctx context.Context, source Source, ids []Identity, opts Options, f
 		return errors.New("missing log source or callback")
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	// Every goroutine started here ends before the call returns: the deferred calls cancel them, then wait.
+	var readers sync.WaitGroup
+	defer readers.Wait()
 	defer cancel()
 	ch := make(chan result)
 	for _, id := range ids {
-		go func(id Identity) {
+		readers.Go(func() {
 			send := func(v result) bool {
 				select {
 				case ch <- v:
@@ -134,13 +141,13 @@ func readAll(ctx context.Context, source Source, ids []Identity, opts Options, f
 				return
 			}
 			closed := make(chan struct{})
-			go func() {
+			readers.Go(func() {
 				select {
 				case <-ctx.Done():
 					stream.Close() //nolint:errcheck // Cancellation closes the stream only to unblock the reader.
 				case <-closed:
 				}
-			}()
+			})
 			err = decode(stream, tty, id, opts, func(r Record) error {
 				if !send(result{record: r}) {
 					return ctx.Err()
@@ -153,7 +160,7 @@ func readAll(ctx context.Context, source Source, ids []Identity, opts Options, f
 				err = fmt.Errorf("logs for %s: %w", id.ContainerID, err)
 			}
 			send(result{err: err, done: true})
-		}(id)
+		})
 	}
 	for remaining := len(ids); remaining > 0; {
 		select {

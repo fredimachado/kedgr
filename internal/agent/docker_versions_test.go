@@ -1,18 +1,25 @@
 package agent
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
+	"kedgr/internal/metrics"
 	"kedgr/internal/monitor"
+	"kedgr/internal/nodeproto"
 	"kedgr/internal/state"
 )
 
@@ -413,4 +420,130 @@ func doctorDockerVersions(t *testing.T, e *engine.Engine) api.Check {
 	}
 	t.Fatalf("docker_versions check missing from doctor report: %+v", report.Checks)
 	return api.Check{}
+}
+
+// rejoiningHost is the agent's own host. Its daemon can join the swarm again under another node ID, and can stop answering
+// the read of it.
+type rejoiningHost struct {
+	opsHost
+	mu    sync.Mutex
+	id    string
+	hangs bool
+	reads int
+}
+
+func (h *rejoiningHost) set(id string, hangs bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.id, h.hangs, h.reads = id, hangs, 0
+}
+
+func (h *rejoiningHost) count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.reads
+}
+
+func (h *rejoiningHost) NodeID(ctx context.Context) (string, error) {
+	h.mu.Lock()
+	h.reads++
+	id, hangs := h.id, h.hangs
+	h.mu.Unlock()
+	if hangs {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+	return id, boundedRead(ctx)
+}
+
+// The cluster monitor keeps the agent's node ID current: within a minute of a rejoin every lookup has the new one, with no
+// read besides the two a minute of the docker_versions check. While the agent's Docker does not answer that read, lookups
+// keep the known ID at once, and the other cluster checks run on time and stay ok.
+func TestClusterMonitorRefreshesTheAgentsNode(t *testing.T) {
+	setHostFiles(t, updateNotifierFiles(""))
+	synctest.Test(t, func(t *testing.T) {
+		agent := &rejoiningHost{id: "n1"}
+		hs, err := engine.HostsOf("pg", map[string]engine.Host{"pg": agent})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		var hellos []time.Time
+		hs.RegisterForTest(engine.Remote{NodeID: "n3", Token: []byte("node-token")}, func(context.Context) (net.Conn, error) {
+			near, far := net.Pipe()
+			go func() {
+				defer far.Close() //nolint:errcheck // A pipe end's close has no failure the test reads.
+				if _, err := http.ReadRequest(bufio.NewReader(far)); err != nil {
+					return
+				}
+				mu.Lock()
+				hellos = append(hellos, time.Now())
+				mu.Unlock()
+				body := fmt.Sprintf(`{"protocol":%d,"node_id":"n3"}`, nodeproto.Protocol)
+				fmt.Fprintf(far, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(body), body) //nolint:errcheck // The agent's read determines the result.
+			}()
+			return near, nil
+		})
+		// minute lets the monitor run for a minute and returns when, within it, the registered server was asked.
+		minute := func() []time.Duration {
+			mu.Lock()
+			hellos = nil
+			mu.Unlock()
+			start := time.Now()
+			<-time.After(time.Minute)
+			synctest.Wait()
+			mu.Lock()
+			defer mu.Unlock()
+			var at []time.Duration
+			for _, hello := range hellos {
+				at = append(at, hello.Sub(start))
+			}
+			return at
+		}
+		own := func(want string) {
+			t.Helper()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			start := time.Now()
+			if id, err := hs.NodeIDOf(ctx, "pg"); err != nil || id != want || time.Since(start) != 0 {
+				t.Errorf("the agent's node %q, %v after %v; want %s at once", id, err, time.Since(start), want)
+			}
+		}
+		sh, f, _, _ := clusterRouteFile(t)
+		f.Server = "pg"
+		sh.Engine = engine.Assemble(&serverCluster{nodes: []engine.Node{
+			{ID: "n1", Hostname: "old", Role: "worker", State: "down"},
+			{ID: "n2", Hostname: "pg", Role: "manager", State: "ready", ManagerReachability: "reachable", EngineVersion: "29.7.2"},
+			{ID: "n3", Hostname: "api1", Role: "worker", State: "ready", EngineVersion: "29.7.2"},
+		}}, hs)
+		sh.Collector = metrics.New(fixedHost{metrics.Host{Mounts: []metrics.Mount{{Path: "/", Total: 100, Available: 80}}}}, nilDocker{})
+		cutoverSample(t, sh.Collector)
+		c := openClusterRouteHost(t, sh, f).cluster
+		c.Start(t.Context())
+		// The rejoin comes between two runs of the checks.
+		<-time.After(time.Second)
+		synctest.Wait()
+		own("n1")
+
+		agent.set("n2", false)
+		usual := minute()
+		own("n2")
+		if n := agent.count(); n != 2 {
+			t.Errorf("%d reads of the agent's node ID in a minute, want the 2 of docker_versions", n)
+		}
+
+		agent.set("n9", true)
+		if hung := minute(); len(usual) == 0 || !slices.Equal(hung, usual) {
+			t.Errorf("the registered server was asked at %v while the agent's Docker hung, want %v as before", hung, usual)
+		}
+		if agent.count() == 0 {
+			t.Error("the hanging read never ran")
+		}
+		own("n2")
+		for _, name := range []string{"server:api1", "swarm_managers"} {
+			if row := cutoverCheck(t, c, name); row.State == monitor.Critical || row.State == monitor.Unknown {
+				t.Errorf("%s while the agent's Docker hung: %+v", name, row)
+			}
+		}
+	})
 }
