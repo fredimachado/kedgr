@@ -447,16 +447,17 @@ func mergeSpans(spans []Span) []Span {
 	return merged
 }
 
-// Replace returns data with marker in place of each span.
-func (m *Matcher) Replace(data []byte, marker string) []byte {
-	return replaceSpans(data, m.Spans(data), marker)
+// Replace returns data with marker in place of each span. The spans in also, such as one CutStart found, are merged with
+// those of the secrets, because replacing one first would leave the rest of a secret that overlaps it.
+func (m *Matcher) Replace(data []byte, marker string, also ...Span) []byte {
+	return replaceSpans(data, append(m.Spans(data), also...), marker)
 }
 
 // ReplaceCut is Replace for data whose end was cut off, so it can end inside a secret or inside an escape of one.
-func (m *Matcher) ReplaceCut(data []byte, marker string) []byte {
-	spans := m.Spans(data)
+func (m *Matcher) ReplaceCut(data []byte, marker string, also ...Span) []byte {
+	spans := append(m.Spans(data), also...)
 	if start := m.cutEnd(data); start < len(data) {
-		spans = mergeSpans(append(spans, Span{Start: start, End: len(data)}))
+		spans = append(spans, Span{Start: start, End: len(data)})
 	}
 	return replaceSpans(data, spans, marker)
 }
@@ -468,7 +469,7 @@ func replaceSpans(data []byte, spans []Span, marker string) []byte {
 	var out bytes.Buffer
 	out.Grow(len(data))
 	prev := 0
-	for _, s := range spans {
+	for _, s := range mergeSpans(spans) {
 		out.Write(data[prev:s.Start])
 		out.WriteString(marker)
 		prev = s.End

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -134,6 +135,96 @@ func TestLogsRefuseANamedReplicaItsServerCannotFind(t *testing.T) {
 		}
 		if got := a.callList() + ";" + b.callList(); strings.Contains(got, "open") {
 			t.Errorf("%s: a log stream was opened: %s", query, got)
+		}
+	}
+}
+
+// splitLogHost is a logHost whose container cB has this log stream and splitSecret in its environment.
+type splitLogHost struct {
+	*logHost
+	wire string
+	tty  bool
+}
+
+const splitSecret = "LEFT-half-RIGHT-half"
+
+func (h splitLogHost) Open(context.Context, string, logs.OpenOptions) (io.ReadCloser, bool, error) {
+	return io.NopCloser(strings.NewReader(h.wire)), h.tty, nil
+}
+func (h splitLogHost) ContainerEnv(context.Context, string) ([]string, error) {
+	return []string{"PASSWORD=" + splitSecret}, nil
+}
+
+// TestLogsHideASecretAcrossDockersSplit reads a line longer than 16384 bytes, which Docker splits inside a secret, in tail
+// and in follow mode: whole, and from the second piece on, as a short tail gives it.
+func TestLogsHideASecretAcrossDockersSplit(t *testing.T) {
+	const left, right, stamp = "LEFT-half-", "RIGHT-half", "2026-12-24T19:20:39.595712637Z "
+	filler := strings.Repeat("x", 16384-len(left))
+	// Docker's json-file driver writes U+FFFD for each half of a character it splits, so these pieces are longer than 16384 bytes.
+	cutLetter := []string{strings.Repeat("x", 16383) + "�", "�" + filler[1:] + left}
+	first, second, later := stamp+filler+left, stamp+right+" end\n", stamp+right+" later\n"
+	mux := func(lines ...string) string {
+		var wire strings.Builder
+		for _, line := range lines {
+			wire.Write(dockerFrame(1, []byte(line)))
+		}
+		return wire.String()
+	}
+	for _, tc := range []struct {
+		name, wire string
+		tty        bool
+		want       []string
+	}{
+		{"whole line, TTY", first + second + later, true, []string{filler + "[REDACTED] end", right + " later"}},
+		{"whole line", mux(first, second, later), false, []string{filler + "[REDACTED] end", right + " later"}},
+		{"whole line that is also split inside a letter, TTY", stamp + cutLetter[0] + stamp + cutLetter[1] + second + later, true,
+			[]string{cutLetter[0] + strings.TrimSuffix(cutLetter[1], left) + "[REDACTED] end", right + " later"}},
+		{"second piece first, TTY", second + later, true, []string{"[REDACTED] end", right + " later"}},
+		{"second piece first", mux(second, later), false, []string{"[REDACTED] end", right + " later"}},
+		{"first line starts with 7 characters of a secret", mux(stamp + "HT-half end\n"), false, []string{"HT-half end"}},
+	} {
+		for _, query := range []string{"", "?follow=1"} {
+			t.Run(tc.name+query, func(t *testing.T) {
+				b := splitLogHost{logHost: &logHost{node: "nB", runsCB: true}, wire: tc.wire, tty: tc.tty}
+				hs, err := engine.HostsOf("a", map[string]engine.Host{"a": &logHost{node: "nA"}, "b": b})
+				if err != nil {
+					t.Fatal(err)
+				}
+				w := httptest.NewRecorder()
+				serveLogs(w, httptest.NewRequest("GET", "/logs"+query, nil), engine.Assemble(logCluster{}, hs), "api", &deploy.Controller{Store: managedAPIStore(t)}, newLimits())
+				if w.Code != 200 {
+					t.Fatalf("logs: %d %s", w.Code, w.Body.String())
+				}
+				var rows []logs.Record
+				if query == "" {
+					if err := json.Unmarshal(w.Body.Bytes(), &rows); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					for event := range strings.SplitSeq(w.Body.String(), "\n\n") {
+						if data, ok := strings.CutPrefix(event, "event: log\ndata: "); ok {
+							var row logs.Record
+							if err := json.Unmarshal([]byte(data), &row); err != nil {
+								t.Fatal(err)
+							}
+							rows = append(rows, row)
+						}
+					}
+				}
+				var got []string
+				for _, row := range rows {
+					got = append(got, row.Message)
+				}
+				if !slices.Equal(got, tc.want) {
+					tail := func(messages []string) (ends []string) {
+						for _, m := range messages {
+							ends = append(ends, m[max(0, len(m)-80):])
+						}
+						return ends
+					}
+					t.Errorf("messages end in %q, want %q", tail(got), tail(tc.want))
+				}
+			})
 		}
 	}
 }

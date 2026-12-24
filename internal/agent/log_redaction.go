@@ -167,6 +167,11 @@ func managedLogSecrets(ctx context.Context, d *deploy.Controller, services manag
 
 const logSecretMarker = "[REDACTED]"
 
+// minSecretRest is the shortest rest of a secret that is hidden at the start of a first line. An ordinary line can start
+// with the last few characters of some secret, such as a "2", and must stay as it is. So up to 7 last characters of a
+// secret can show, in the rare case that Docker split a line there and the read starts at the second piece.
+const minSecretRest = 8
+
 // newLogMatcher builds the matcher for the secrets of one request, whose lines all go through it.
 func newLogMatcher(secrets []string) *redact.Matcher {
 	values := make([][]byte, len(secrets))
@@ -180,11 +185,20 @@ func newLogMatcher(secrets []string) *redact.Matcher {
 func redactLogs(rows []logs.Record, matcher *redact.Matcher, re *regexp.Regexp) []logs.Record {
 	out := make([]logs.Record, 0, len(rows))
 	for _, r := range rows {
+		message := []byte(r.Message)
 		if r.Truncated {
-			prefix := strings.TrimSuffix(r.Message, logs.TruncationMarker)
-			r.Message = string(matcher.ReplaceCut([]byte(prefix), logSecretMarker)) + logs.TruncationMarker
+			message = []byte(strings.TrimSuffix(r.Message, logs.TruncationMarker))
+		}
+		var rest []redact.Span
+		if r.First {
+			if end := matcher.CutStart(message); end >= minSecretRest {
+				rest = append(rest, redact.Span{End: end})
+			}
+		}
+		if r.Truncated {
+			r.Message = string(matcher.ReplaceCut(message, logSecretMarker, rest...)) + logs.TruncationMarker
 		} else {
-			r.Message = string(matcher.Replace([]byte(r.Message), logSecretMarker))
+			r.Message = string(matcher.Replace(message, logSecretMarker, rest...))
 		}
 		if re == nil || re.MatchString(r.Message) {
 			out = append(out, r)
