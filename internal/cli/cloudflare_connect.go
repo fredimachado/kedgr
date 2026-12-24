@@ -897,13 +897,18 @@ func sameSortedStrings(a, b []string) bool {
 	return slices.Equal(ca, cb)
 }
 
-// redactCloudflareText replaces each secret in text, also where it is escaped as in JSON or Go, or encoded for a URL.
+// redactCloudflareText is hideCloudflareSecrets for text that goes to a terminal.
 func redactCloudflareText(text string, secrets ...string) string {
+	return terminalSafe(hideCloudflareSecrets(text, secrets...))
+}
+
+// hideCloudflareSecrets replaces each secret in text, also where it is escaped as in JSON or Go, or encoded for a URL.
+func hideCloudflareSecrets(text string, secrets ...string) string {
 	forms := make([][]byte, 0, len(secrets)*2)
 	for _, s := range secrets {
 		forms = append(forms, []byte(s), []byte(url.QueryEscape(s)))
 	}
-	return terminalSafe(string(redact.New(forms).Replace([]byte(text), "[redacted]")))
+	return string(redact.New(forms).Replace([]byte(text), "[redacted]"))
 }
 
 func writeCloudflareConnectOutcomeJSON(out io.Writer, plan cloudflarePlan, outcome cloudflareOutcome) error {

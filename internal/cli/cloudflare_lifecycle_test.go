@@ -413,6 +413,27 @@ func TestCloudflareManualStatusUsesIngressStatusEndpoint(t *testing.T) {
 	})
 }
 
+// The agent's ingress health string is printed as it arrives, so the text output filters it.
+func TestCloudflareManualStatusFiltersAgentHealth(t *testing.T) {
+	agent := newFakeConnectAgent(t, "shop", "prod")
+	agent.credential = api.CloudflareCredentialStatus{Project: "shop", Environment: "prod", Mode: "manual", SecretName: "CF_TOKEN"}
+	agent.ingress = &api.IngressStatus{Configured: true, Cloudflare: "available\x1b]0;x\x07\nManagement     managed"}
+	t.Setenv("KEDGR_ENV", "")
+	cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+	t.Setenv("KEDGR_CONFIG", cfg)
+	_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+	t.Chdir(t.TempDir())
+
+	code, out, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg)
+	if code != 0 || errs != "" {
+		t.Fatalf("exit=%d err=%q", code, errs)
+	}
+	want := `Agent health   ingress configured; cloudflare available\x1b]0;x\x07 Management     managed` + "\n"
+	if !strings.Contains(out, want) || strings.ContainsAny(out, "\x1b\x07") {
+		t.Fatalf("status output lacks %q:\n%q", want, out)
+	}
+}
+
 func TestCloudflareManualStatusReportsAppliedAccountID(t *testing.T) {
 	agent := newFakeConnectAgent(t, "shop", "prod")
 	agent.credentialHook = func(*http.Request) (int, []byte, bool) {

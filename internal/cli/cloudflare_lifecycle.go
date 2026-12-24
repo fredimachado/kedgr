@@ -923,7 +923,7 @@ func writeCloudflareEnvironmentStatusText(out io.Writer, res cloudflareEnvironme
 		fmt.Fprintf(out, "Provider check %s\n", formatProviderVerification(res.providerVerification))
 	}
 	if res.agentHealth != "" {
-		fmt.Fprintf(out, "Agent health   %s\n", res.agentHealth)
+		fmt.Fprintf(out, "Agent health   %s\n", terminalSafe(res.agentHealth))
 	}
 	if len(res.Checks) > 0 {
 		parts := make([]string, 0, len(res.Checks))

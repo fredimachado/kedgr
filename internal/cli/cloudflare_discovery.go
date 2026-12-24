@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"kedgr/internal/cfoauth"
@@ -150,6 +151,20 @@ func runCloudflareDiscovery(command string, args []string, out, errout io.Writer
 		}
 		return cmp.Compare(a.ID, b.ID)
 	})
+	// Cloudflare could echo a session token in any string it returns, and a zone name is lower-cased before it gets
+	// here. JSON keeps the rest of a value for a script to read; the text output below also filters control characters.
+	hide := func(s string) string {
+		return hideCloudflareSecrets(s, grant.AccessToken, grant.RefreshToken,
+			strings.ToLower(grant.AccessToken), strings.ToLower(grant.RefreshToken))
+	}
+	for i := range accountRows {
+		a := &accountRows[i]
+		a.ID, a.Name = hide(a.ID), hide(a.Name)
+	}
+	for i := range zones {
+		z := &zones[i]
+		z.AccountID, z.ID, z.Name, z.Status = hide(z.AccountID), hide(z.ID), hide(z.Name), hide(z.Status)
+	}
 	if opts.asJSON {
 		var result any = cloudflareAccountsResult{Accounts: accountRows}
 		if command == "zones" {
@@ -167,12 +182,12 @@ func runCloudflareDiscovery(command string, args []string, out, errout io.Writer
 		fmt.Fprintln(out, "No accessible Cloudflare accounts.")
 	}
 	for _, a := range accountRows {
-		fmt.Fprintf(out, "Account  %s  %s\n", a.ID, a.Name)
+		fmt.Fprintf(out, "Account  %s  %s\n", a.ID, terminalSafe(a.Name))
 		if command == "zones" {
 			count := 0
 			for _, z := range zones {
 				if z.AccountID == a.ID {
-					fmt.Fprintf(out, "  Zone   %s  %s  %s\n", z.ID, z.Name, z.Status)
+					fmt.Fprintf(out, "  Zone   %s  %s  %s\n", z.ID, terminalSafe(z.Name), terminalSafe(z.Status))
 					count++
 				}
 			}
