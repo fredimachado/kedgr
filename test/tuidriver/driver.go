@@ -97,6 +97,8 @@ func (r *redactor) longest() int {
 	return n
 }
 
+var errSecretShown = errors.New("a secret value appeared in the program's output")
+
 var tokenVar = regexp.MustCompile(`^KEDGR_.*TOKEN.*$`)
 
 // newRedactor collects the values of every KEDGR_*TOKEN* variable and of the named variables.
@@ -259,11 +261,10 @@ var (
 	syncEnd   = []byte(ansi.ResetModeSynchronizedOutput)
 )
 
-// defaultMaxSyncFrameBytes caps a buffered synchronized update so a program that
-// opens CSI ? 2026 h and never closes it cannot grow memory without bound.
-// parseSize allows at most 1000x1000 (1,000,000) cells; even worst-case per-cell
-// 24-bit fg+bg SGR styling (~50 bytes/cell) is ~50 MiB, so 64 MiB leaves headroom
-// above any valid frame.
+// defaultMaxSyncFrameBytes caps a synchronized update, both markers included, so a
+// program that opens CSI ? 2026 h and never closes it cannot grow memory without
+// bound. It is the driver's own limit, not a bound derived from the cell count: one
+// cell can hold any number of combining characters.
 const defaultMaxSyncFrameBytes = 64 << 20
 
 // syncFramer holds bytes between CSI ? 2026 h and CSI ? 2026 l so each
@@ -317,27 +318,31 @@ func (f *syncFramer) feed(chunk []byte, apply func([]byte)) error {
 		start := max(f.searchFrom-(len(syncEnd)-1), len(syncStart))
 		f.buf = append(f.buf, data...)
 		data = nil
+		// The frame ends with its closing marker; while it is open, it is all of buf.
+		end, closed := len(f.buf), false
 		if rel := bytes.Index(f.buf[start:], syncEnd); rel >= 0 {
-			end := start + rel + len(syncEnd)
-			f.frames.Add(1)
-			apply(f.buf[:end])
-			var rem []byte
-			if end < len(f.buf) {
-				rem = append([]byte(nil), f.buf[end:]...)
-			}
-			f.inSync = false
-			f.buf = f.buf[:0]
-			f.searchFrom = 0
-			data = rem
-			continue
+			end, closed = start+rel+len(syncEnd), true
 		}
-		f.searchFrom = len(f.buf)
-		if len(f.buf) > f.limit() {
+		if end > f.limit() {
 			f.inSync = false
 			f.buf = nil
 			f.searchFrom = 0
-			return fmt.Errorf("synchronized output frame exceeded %d bytes without closing", f.limit())
+			return fmt.Errorf("synchronized output frame exceeded %d bytes", f.limit())
 		}
+		if !closed {
+			f.searchFrom = end
+			continue
+		}
+		f.frames.Add(1)
+		apply(f.buf[:end])
+		var rem []byte
+		if end < len(f.buf) {
+			rem = append([]byte(nil), f.buf[end:]...)
+		}
+		f.inSync = false
+		f.buf = f.buf[:0]
+		f.searchFrom = 0
+		data = rem
 	}
 	return nil
 }
@@ -413,6 +418,18 @@ func (s *session) setPumpErr(err error) {
 func (s *session) pumpErr() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.err
+}
+
+// end marks the session as over and returns what failed it while it ran. Both happen under mu, so that no failure is recorded
+// in between: what goes wrong afterwards comes from ending the session.
+func (s *session) end() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopping.Store(true)
+	if s.leaked {
+		return errSecretShown
+	}
 	return s.err
 }
 
@@ -551,7 +568,7 @@ func (r *runner) wait(ctx context.Context, timeout time.Duration, desc string, c
 	deadline := time.Now().Add(timeout)
 	for {
 		if r.s.hasLeaked() {
-			return errors.New("a secret value appeared in the program's output")
+			return errSecretShown
 		}
 		if err := r.s.pumpErr(); err != nil {
 			return err
@@ -647,12 +664,22 @@ func (r *runner) do(ctx context.Context, s step) error {
 		select {
 		case <-r.s.exited:
 		default:
-			select {
-			case <-r.s.exited:
-			case <-timer.C:
-				return fmt.Errorf("the program did not exit within %s", d)
-			case <-ctx.Done():
-				return ctx.Err()
+			// A pump that stopped on an error no longer reads, so the program can block on a full terminal and never exit.
+			pumpDone := r.s.pumpDone
+			for running := true; running; {
+				select {
+				case <-r.s.exited:
+					running = false
+				case <-pumpDone:
+					if err := r.s.pumpErr(); err != nil {
+						return err
+					}
+					pumpDone = nil
+				case <-timer.C:
+					return fmt.Errorf("the program did not exit within %s", d)
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 		}
 		if r.s.pumpDone != nil {
@@ -692,6 +719,8 @@ type config struct {
 	redactEnv  []string
 	env        []string
 	progressTo io.Writer
+	// beforeEnd lets a test record a failure after the last step and before the session ends.
+	beforeEnd func(*session)
 }
 
 // run runs the script and returns the exit code of the driver: 0 when every step worked, 1 when a step failed or a secret was on
@@ -735,16 +764,9 @@ func run(c config, stderr io.Writer) int {
 	r := &runner{s: s, out: c.out, rd: rd}
 	results := make([]stepResult, 0, len(steps))
 	code := 0
-	for i, st := range steps {
-		start := time.Now()
-		err := r.do(ctx, st)
-		if err == nil && s.hasLeaked() {
-			err = errors.New("a secret value appeared in the program's output")
-		}
-		if err == nil {
-			err = s.pumpErr()
-		}
-		res := stepResult{Index: i, Step: st.describe(), OK: err == nil, Elapsed: time.Since(start).Round(time.Millisecond).String()}
+	record := func(desc string, start time.Time, err error) {
+		i := len(results)
+		res := stepResult{Index: i, Step: desc, OK: err == nil, Elapsed: time.Since(start).Round(time.Millisecond).String()}
 		if err != nil {
 			res.Error = rd.apply(err.Error())
 			name := fmt.Sprintf("FAILED-%d", i)
@@ -754,9 +776,27 @@ func run(c config, stderr io.Writer) int {
 			code = 1
 		}
 		results = append(results, res)
+	}
+	for _, st := range steps {
+		start := time.Now()
+		err := r.do(ctx, st)
+		if err == nil && s.hasLeaked() {
+			err = errSecretShown
+		}
+		if err == nil {
+			err = s.pumpErr()
+		}
+		record(st.describe(), start, err)
 		if err != nil {
 			break
 		}
+	}
+	if c.beforeEnd != nil {
+		c.beforeEnd(s)
+	}
+	// A failure can arrive after the last step has looked for one.
+	if err := s.end(); err != nil && code == 0 {
+		record("end of session", time.Now(), err)
 	}
 	name := "steps.json"
 	if abs1, e1 := filepath.Abs(c.script); e1 == nil {
