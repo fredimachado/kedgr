@@ -223,7 +223,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 			return 2
 		}
 		if isServerMutationAction(sub) {
-			return runServerMutation(args, out, errout)
+			return runServerMutation(args, out, errout, intent)
 		}
 	}
 	var config, env, project string
@@ -268,7 +268,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 			i++
 			value = args[i]
 			if swallowed == "" {
-				swallowed = agentclient.FlagValueRefusal(name, value, func(word string) bool { return isReadFlag(cmd, word) })
+				swallowed = agentclient.FlagValueRefusal(name, value)
 			}
 			if value == "--" || (cmd == "checks" && strings.HasPrefix(value, "-")) {
 				// -- ends the arguments wherever it stands, so it is never a flag's value.

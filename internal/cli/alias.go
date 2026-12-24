@@ -161,7 +161,9 @@ type aliasIntent struct {
 func expandAlias(cmd string, args []string) (expanded []string, dir string, intent *aliasIntent, ok bool, err error) {
 	dir, env, project, config := manifest.DefaultDir(), "", "", ""
 	var envGiven, projectGiven, configGiven bool
-	var flags, dirs, rest []string
+	var flags, manifestDir, rest []string
+	var swallowed string
+	var help bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -174,6 +176,9 @@ func expandAlias(cmd string, args []string) (expanded []string, dir string, inte
 				return nil, "", nil, false, fmt.Errorf("missing value for %s", a)
 			}
 			i++
+			if swallowed == "" {
+				swallowed = agentclient.FlagValueRefusal(a, args[i])
+			}
 			switch a {
 			case "-e":
 				env = args[i]
@@ -189,11 +194,15 @@ func expandAlias(cmd string, args []string) (expanded []string, dir string, inte
 				flags = append(flags, a, args[i])
 			case "--manifest-dir":
 				dir = args[i]
-				dirs = append(dirs, dir)
+				manifestDir = []string{a, args[i]}
 			}
 		default:
+			help = help || isHelpFlag(a)
 			rest = append(rest, a)
 		}
+	}
+	if swallowed != "" && !help {
+		return nil, "", nil, false, errors.New(swallowed)
 	}
 	if configGiven {
 		if _, err := agentclient.ConfigLocation(config, true); err != nil {
@@ -235,17 +244,11 @@ func expandAlias(cmd string, args []string) (expanded []string, dir string, inte
 	line := func(pairs []string) []string {
 		return append(prefix(pairs), rest...)
 	}
-	flagsAndDirs := slices.Clone(flags)
-	for _, d := range dirs {
-		flagsAndDirs = append(flagsAndDirs, "--manifest-dir", d)
-	}
-	// --manifest-dir is read for the lookup above. It goes on to the expanded line when that command takes it, or when its
-	// value is a flag of that command: the command's own parser then refuses the line, and the flag is not lost here.
+	// --manifest-dir is read for the lookup above. It goes on to the expanded line only when that command takes it.
 	trusted := prefix(flags)
 	expanded = line(flags)
-	withDir := line(flagsAndDirs)
-	if len(dirs) > 0 && (acceptsFlag(withDir, "--manifest-dir") || slices.ContainsFunc(dirs, func(d string) bool { return isHelpFlag(d) || lineKnowsFlag(withDir, d) })) {
-		trusted = prefix(flagsAndDirs)
+	if withDir := line(append(slices.Clone(flags), manifestDir...)); len(manifestDir) > 0 && acceptsFlag(withDir, "--manifest-dir") {
+		trusted = prefix(append(slices.Clone(flags), manifestDir...))
 		expanded = withDir
 	}
 	intent = &aliasIntent{
@@ -284,24 +287,13 @@ func checkAliasIntent(errout io.Writer, intent *aliasIntent, env, project, confi
 	return 1
 }
 
-// lineKnowsFlag reports whether word is a flag of the command the line runs.
-func lineKnowsFlag(line []string, word string) bool {
-	cmd, args := line[0], line[1:]
-	if isDeploymentCommand(cmd) {
-		return isChangeFlag(cmd, word)
-	}
-	if sub, _ := serverSubcommand(args); cmd == "server" && isServerMutationAction(sub) {
-		return isServerMutationFlag(word)
-	}
-	return isReadFlag(cmd, word)
-}
-
-// acceptsFlag reports whether the command line takes flag. It asks the list that already refuses the flags a change command does
-// not read: changeFlags, under the key of the line's command and subcommand. lineKnowsFlag is wider there: it knows
-// --manifest-dir for secret import because secret set takes it. Any other command has one list, so the two agree.
+// acceptsFlag reports whether the command line takes flag. It asks the list that already refuses the flags a command does not
+// read: changeFlags, under the key of the line's command and subcommand, or serverMutationFlags. Any other command, such as
+// a read command, takes none of these flags.
 func acceptsFlag(line []string, flag string) bool {
-	if !isDeploymentCommand(line[0]) {
-		return lineKnowsFlag(line, flag)
+	if sub, _ := serverSubcommand(line[1:]); line[0] == "server" && isServerMutationAction(sub) {
+		_, known := serverMutationFlags[flag]
+		return known
 	}
 	f, err := parseDeploymentArgs(line[0], line[1:])
 	if err != nil {

@@ -13,7 +13,7 @@ import (
 
 const commandHelpUsage = "usage: kedgr help <command> [subcommand]"
 
-func isHelpFlag(arg string) bool { return agentclient.IsHelpFlag(arg) }
+func isHelpFlag(arg string) bool { return arg == "--help" || arg == "-h" }
 
 func runNamedHelp(args []string, out, errout io.Writer, dir string) int {
 	if len(args) > 2 || !slices.Contains(publicCommands, args[0]) ||
@@ -106,12 +106,6 @@ var readFlags = map[string]readFlag{
 
 func (f readFlag) appliesTo(cmd string) bool {
 	return f.commands == nil || slices.Contains(f.commands, cmd)
-}
-
-// isReadFlag reports whether word is a flag that cmd applies, as its help lists them.
-func isReadFlag(cmd, word string) bool {
-	option, known := readFlags[word]
-	return known && option.appliesTo(cmd)
 }
 
 // readUsage is the usage line of a command the read parser serves, as its help prints it and as a usage mistake refuses with.
@@ -222,7 +216,7 @@ func (flags localFlags) parse(args []string) (arg, refusal string, ok bool) {
 				return name, "", false
 			}
 			value = args[i]
-			if refusal := agentclient.FlagValueRefusal(name, value, func(word string) bool { return flags.index(word) != -1 }); refusal != "" {
+			if refusal := agentclient.FlagValueRefusal(name, value); refusal != "" {
 				return "", refusal, false
 			}
 		}
@@ -231,19 +225,14 @@ func (flags localFlags) parse(args []string) (arg, refusal string, ok bool) {
 	return "", "", true
 }
 
-// parseFlagSet is fs.Parse for a command line. It refuses a value that is another flag of fs, in the way fs reports its own
-// errors.
+// parseFlagSet is fs.Parse for a command line. It refuses a value that is a Kedgr flag, in the way fs reports its own errors.
 func parseFlagSet(fs *flag.FlagSet, args []string) error {
-	known := func(word string) bool {
-		name, dashed := strings.CutPrefix(word, "-")
-		return dashed && fs.Lookup(strings.TrimPrefix(name, "-")) != nil
-	}
 	for i := 0; i < len(args) && args[i] != "--" && args[i] != "-" && strings.HasPrefix(args[i], "-"); i++ {
 		if !takesNextWord(fs, args[i]) || i+1 == len(args) {
 			continue
 		}
 		i++
-		if refusal := agentclient.FlagValueRefusal(args[i-1], args[i], known); refusal != "" {
+		if refusal := agentclient.FlagValueRefusal(args[i-1], args[i]); refusal != "" {
 			fmt.Fprintln(fs.Output(), refusal)
 			if fs.Usage != nil {
 				fs.Usage()

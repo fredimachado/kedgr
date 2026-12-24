@@ -195,15 +195,12 @@ var serverMutationFlags = map[string]bool{
 	"-e": true, "--project": true, "--manifest-dir": true, "--timeout": true, "--dry-run": false, "--json": false,
 }
 
-func isServerMutationFlag(word string) bool {
-	_, known := serverMutationFlags[word]
-	return known
-}
-
-func runServerMutation(args []string, out, errout io.Writer) (code int) {
+// runServerMutation runs server drain, activate or remove. intent is non-nil for an expanded alias: the parsed selectors must
+// match it.
+func runServerMutation(args []string, out, errout io.Writer, intent *aliasIntent) (code int) {
 	var env, project, dir, timeoutRaw string
 	var swallowed string
-	var dryRun, asJSON, help, envGiven, timeoutGiven, projectGiven bool
+	var dryRun, asJSON, help, envGiven, timeoutGiven, projectGiven, dirGiven bool
 	var positional []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -235,7 +232,7 @@ func runServerMutation(args []string, out, errout io.Writer) (code int) {
 				return 2
 			}
 			if swallowed == "" {
-				swallowed = agentclient.FlagValueRefusal(arg, value, isServerMutationFlag)
+				swallowed = agentclient.FlagValueRefusal(arg, value)
 			}
 		}
 		switch arg {
@@ -244,7 +241,7 @@ func runServerMutation(args []string, out, errout io.Writer) (code int) {
 		case "--project":
 			project, projectGiven = value, true
 		case "--manifest-dir":
-			dir = value
+			dir, dirGiven = value, true
 		case "--timeout":
 			timeoutRaw, timeoutGiven = value, true
 		case "--dry-run":
@@ -296,6 +293,9 @@ func runServerMutation(args []string, out, errout io.Writer) (code int) {
 	if projectGiven && !scope.ValidProject(project) {
 		printRefusal(errout, serverUsage, !asJSON)
 		return 2
+	}
+	if code := checkAliasIntent(errout, intent, env, project, "", dir, projectGiven, false, dirGiven); code != 0 {
+		return code
 	}
 	if dir == "" {
 		dir = "."

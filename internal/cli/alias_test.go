@@ -580,7 +580,8 @@ func TestAliasRefusesProjectChangedThroughReadGrepValue(t *testing.T) {
 }
 
 // Alias validation skips "--project" as the value of "--role" (a deployment flag), while the read parser reads "--role" as
-// the value of "--server" and selects project "other". The read-side intent check must refuse that before any request.
+// the value of "--server". It refuses that value, so the line never selects project "other". The read-side intent check
+// behind it gets a line that names the other project outright.
 func TestAliasRefusesProjectChangedThroughReadServerFlag(t *testing.T) {
 	demo, demoReqs := aliasAgent(t)
 	other, otherReqs := aliasAgent(t)
@@ -593,7 +594,12 @@ func TestAliasRefusesProjectChangedThroughReadServerFlag(t *testing.T) {
 	t.Chdir(writeAliasDir(t, aliasManifest+"  peek: stats --server --role --project other\n"))
 	var out, errs bytes.Buffer
 	code := Run([]string{"peek", "-e", "dev", "--config", cfg}, &out, &errs)
-	if code == 0 || out.Len() != 0 || !strings.Contains(errs.String(), "alias peek targets a different project") {
+	if code != 2 || out.Len() != 0 || !strings.HasPrefix(errs.String(), flagValueText("--server", "--role")) {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), errs.String())
+	}
+	errs.Reset()
+	code = runIn([]string{"stats", "-e", "dev", "--config", cfg, "--project", "other"}, &out, &errs, ".", &aliasIntent{name: "peek", env: "dev", config: cfg, configGiven: true})
+	if code != 1 || out.Len() != 0 || !strings.Contains(errs.String(), "alias peek targets a different project") {
 		t.Fatalf("exit %d, stdout %q, stderr %q", code, out.String(), errs.String())
 	}
 	if len(demoReqs()) != 0 || len(otherReqs()) != 0 {

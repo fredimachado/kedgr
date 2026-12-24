@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"flag"
 	"maps"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/selfupdate"
@@ -75,6 +77,16 @@ func TestSwallowedFlagIsRefused(t *testing.T) {
 		{"context", []string{"context", "add"}, []string{"--project", "shop", "-e", "prod", "--url", "http://10.0.0.1:7710"}, "--token-env", "--save-token", "SHOP_TOKEN", contextUsage},
 		{"cloudflare", []string{"cloudflare", "connect"}, []string{"--project", "demo"}, "-e", "--dry-run", "dev", cloudflareUsage},
 		{"skill", []string{"skill", "install"}, nil, "--dir", "--user", "skills", skillInstallUsage},
+		{"skill with one-dash help", []string{"skill", "install"}, nil, "--dir", "-help", "skills", skillInstallUsage},
+		{"skill with two-dash h", []string{"skill", "install"}, nil, "--dir", "--h", "skills", skillInstallUsage},
+		// Flags of another form or another command.
+		{"cloudflare form", []string{"cloudflare", "rotate"}, []string{"--project", "demo"}, "-e", "--dry-run", "dev", cloudflareUsage},
+		{"context form", []string{"context", "remove"}, []string{"--project", "demo"}, "-e", "--json", "dev", contextUsage},
+		{"server form", []string{"server", "drain", "s1"}, []string{"--manifest-dir", dir}, "-e", "--config", "dev", serverUsage},
+		{"server list form", []string{"server", "list"}, nil, "-e", "--dry-run", "dev", serverUsage},
+		{"config form", []string{"config", "validate"}, []string{"--manifest-dir", dir}, "-e", "--overlay", "dev", "usage: kedgr config validate [flags]"},
+		{"message", []string{"lock", "acquire"}, []string{"-e", "dev"}, "-m", "--adopt", "fixed", "usage: kedgr lock acquire [flags]"},
+		{"grep", []string{"logs", "api"}, []string{"-e", "dev"}, "--grep", "--watch", "watch", "usage: kedgr logs APP [flags]"},
 		{"state-restore", []string{"state-restore"}, nil, "--object", "--bucket", "demo/dev/x", stateRestoreUsage},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -105,54 +117,148 @@ func TestSetupProbeRefusesASwallowedFlag(t *testing.T) {
 	}
 }
 
-// TestEveryValueFlagRefusesAnotherFlag takes the commands and their flags from the help output, so a new command or flag is
-// covered without a row here.
-func TestEveryValueFlagRefusesAnotherFlag(t *testing.T) {
-	cfg, reached := flagValueFixture(t)
-	check := func(command []string, flags map[string]bool) {
-		known := append(slices.Sorted(maps.Keys(flags)), "--help", "-h")
-		for _, name := range known {
-			if !flags[name] {
+// commandForm is the command line of a usage line, up to its first flag or optional part. An argument in capitals stands
+// for itself: secret set NAME.
+func commandForm(usage string) string {
+	var words []string
+	for _, word := range strings.Fields(strings.TrimPrefix(usage, "usage: kedgr ")) {
+		if strings.ContainsAny(word[:1], "[<(-|") {
+			break
+		}
+		words = append(words, word)
+	}
+	return strings.Join(words, " ")
+}
+
+// commandForms are the flags of every command form, each with whether it takes a value. They come from the help output, and
+// for the parsers whose help prints no list from the table they parse with.
+func commandForms(t *testing.T) map[string]map[string]bool {
+	t.Helper()
+	forms := make(map[string]map[string]bool)
+	add := func(form, name string, takesValue bool) {
+		if forms[form] == nil {
+			forms[form] = make(map[string]bool)
+		}
+		if name != "" {
+			forms[form][name] = takesValue
+		}
+	}
+	for key, help := range commandHelpArgs() {
+		code, out, errs := runCLI(help...)
+		if code != 0 || errs != "" {
+			t.Fatalf("%s help: exit %d, stderr %q", key, code, errs)
+		}
+		form, listed := "", false
+		for line := range strings.SplitSeq(out, "\n") {
+			fields := strings.Fields(line)
+			switch {
+			case strings.HasPrefix(line, "usage: kedgr "):
+				form, listed = commandForm(line), false
+				add(form, "", false)
+			case line == "Flags:":
+				listed = true
+			case listed && strings.HasPrefix(line, "  -") && fields[0] != "-h,":
+				add(form, fields[0], len(fields) > 1 && fields[1] == "VALUE")
+			}
+		}
+	}
+	for _, action := range []string{"drain", "activate", "remove"} {
+		for name, takesValue := range serverMutationFlags {
+			add("server "+action+" NAME", name, takesValue)
+		}
+	}
+	for _, command := range []string{"health", "doctor", "servers"} {
+		setupProbeFlagSet(command, new(string), new(string), new(time.Duration)).VisitAll(func(f *flag.Flag) {
+			add("agent setup-probe "+command, "--"+f.Name, flagTakesValue(f))
+		})
+	}
+	return forms
+}
+
+func TestFlagNamesListEveryFlag(t *testing.T) {
+	flagValueFixture(t)
+	used := map[string]bool{"help": true, "h": true}
+	for form, flags := range commandForms(t) {
+		for name := range flags {
+			name = strings.TrimLeft(name, "-")
+			used[name] = true
+			if !slices.Contains(agentclient.FlagNames, name) {
+				t.Errorf("agentclient.FlagNames misses %s of %s", name, form)
+			}
+		}
+	}
+	for _, name := range agentclient.FlagNames {
+		if !used[name] {
+			t.Errorf("agentclient.FlagNames has %s, which no command takes", name)
+		}
+	}
+}
+
+// TestEveryFormRefusesAFlagOfAnotherCommand gives each value flag of each command form a flag that no form of that command
+// takes.
+func TestEveryFormRefusesAFlagOfAnotherCommand(t *testing.T) {
+	_, reached := flagValueFixture(t)
+	forms := commandForms(t)
+	expected := []string{"agent", "agent token", "agent setup-probe health", "agent setup-probe doctor", "agent setup-probe servers",
+		"mcp", "ui", "setup", "migrate", "node", "state-restore", "update", "skill install",
+		"server list", "server drain NAME", "server activate NAME", "server remove NAME"}
+	for key := range changeFlags {
+		expected = append(expected, commandForm(changeHelpUsage(key)))
+	}
+	for _, name := range readCommandNames {
+		if name != "server" {
+			expected = append(expected, commandForm(readUsage(name)))
+		}
+	}
+	for name := range contextCommands {
+		expected = append(expected, "context "+name)
+	}
+	for name := range cloudflareCommands {
+		if !slices.Contains([]string{"accounts", "logout"}, name) { // They take no value.
+			expected = append(expected, "cloudflare "+name)
+		}
+	}
+	exercised := make(map[string]bool)
+	for form, flags := range forms {
+		command := strings.Fields(form)
+		own := make(map[string]bool)
+		for other, names := range forms {
+			if strings.Fields(other + " ")[0] == command[0] {
+				maps.Copy(own, names)
+			}
+		}
+		foreign := agentclient.FlagNames[slices.IndexFunc(agentclient.FlagNames, func(name string) bool { return len(name) > 1 && name != "help" && !hasFlag(own, name) })]
+		for name, takesValue := range flags {
+			if !takesValue {
 				continue
 			}
-			for _, value := range known {
-				args := append(slices.Clone(command), name, value)
+			exercised[form] = true
+			want := flagValueText(name, "--"+foreign) + "usage: "
+			if strings.HasPrefix(form, "agent setup-probe ") {
+				want = "setup-probe: invalid arguments\n"
+			}
+			for _, tail := range [][]string{{name, "--" + foreign}, {name, "--" + foreign, name, "x"}} {
+				args := slices.Concat(command, tail)
 				code, out, errs := runCLI(args...)
-				if code != 2 || out != "" || !strings.HasPrefix(errs, flagValueText(name, value)) || !strings.Contains(errs, "\nusage: ") || reached.Load() != 0 {
+				if code != 2 || out != "" || !strings.HasPrefix(errs, want) || reached.Load() != 0 {
 					t.Errorf("%q: exit %d, stdout %q, stderr %q, reached %d", args, code, out, errs, reached.Load())
 				}
 			}
 		}
 	}
-	checked := 0
-	for key, help := range commandHelpArgs() {
-		code, out, errs := runCLI(help...)
-		sections := strings.Split(out, "\nFlags:\n")
-		if code != 0 || errs != "" || len(sections) < 2 {
-			t.Fatalf("%s help: exit %d, stdout %q, stderr %q", key, code, out, errs)
+	for _, form := range expected {
+		if !exercised[form] {
+			t.Errorf("no value flag of %q was tried", form)
 		}
-		if len(sections) > 2 {
-			continue // The help of several subcommands. Each has its own entry.
-		}
-		flags := make(map[string]bool)
-		for line := range strings.SplitSeq(sections[1], "\n") {
-			if fields := strings.Fields(line); strings.HasPrefix(line, "  -") && fields[0] != "-h," {
-				flags[fields[0]] = len(fields) > 1 && fields[1] == "VALUE"
-			}
-		}
-		command := slices.DeleteFunc(slices.Clone(help), func(word string) bool { return word == "help" || word == "--help" })
-		check(command, flags)
-		checked++
-	}
-	for _, action := range []string{"drain", "activate", "remove"} {
-		check([]string{"server", action, "s1"}, serverMutationFlags)
-	}
-	if checked < len(changeFlags) {
-		t.Errorf("checked %d commands, fewer than the %d change commands: %s", checked, len(changeFlags), cfg)
 	}
 }
 
-func TestValuesThatAreNoFlagOfTheCommandStillWork(t *testing.T) {
+func hasFlag(flags map[string]bool, name string) bool {
+	_, ok := flags["--"+name]
+	return ok
+}
+
+func TestValuesThatAreNoFlagStillWork(t *testing.T) {
 	flagValueFixture(t)
 	srv, requests := aliasAgent(t)
 	t.Setenv(agentclient.ConfigEnv, ingressCLIConfig(t, srv.URL))
@@ -162,10 +268,9 @@ func TestValuesThatAreNoFlagOfTheCommandStillWork(t *testing.T) {
 	}{
 		{[]string{"lock", "acquire", "-e", "dev", "-m", "-- fixed"}, `"-- fixed"`},
 		{[]string{"lock", "acquire", "-e", "dev", "-m", "-5"}, `"-5"`},
-		{[]string{"lock", "acquire", "-e", "dev", "-m", "--adopt"}, `"--adopt"`},
 		{[]string{"lock", "acquire", "-e", "dev", "-m", "--dry-run was wrong"}, `"--dry-run was wrong"`},
 		{[]string{"exec", "api", "-e", "dev", "--role", "web", "--", "tool", "-e", "--dry-run", "--role", "--json"}, `["tool","-e","--dry-run","--role","--json"]`},
-		{[]string{"logs", "api", "-e", "dev", "--grep", "--watch"}, "grep=--watch"},
+		{[]string{"logs", "api", "-e", "dev", "--grep", "watch"}, "grep=watch"},
 		{[]string{"logs", "api", "-e", "dev", "--grep", "-5"}, "grep=-5"},
 	} {
 		before := len(requests())
@@ -210,6 +315,7 @@ func TestWordsAfterDashDashAreNotCheckedAsFlagValues(t *testing.T) {
 
 func TestHelpWinsOverASwallowedFlag(t *testing.T) {
 	_, reached := flagValueFixture(t)
+	t.Chdir(writeDevOnlyHoldAlias(t, "restart api"))
 	for _, args := range [][]string{
 		{"agent", "token", "--scope", "--agent", "--help"},
 		{"deploy", "api", "-e", "--dry-run", "--help"},
@@ -218,6 +324,7 @@ func TestHelpWinsOverASwallowedFlag(t *testing.T) {
 		{"mcp", "-e", "--project", "--help"},
 		{"setup", "-e", "--dry-run", "--help"},
 		{"skill", "install", "--dir", "--user", "--help"},
+		{"hold", "-e", "dev", "--manifest-dir", "--dry-run", "--manifest-dir", ".", "--help"},
 	} {
 		code, out, errs := runCLI(args...)
 		if code != 0 || !strings.HasPrefix(out, "usage: ") || errs != "" || reached.Load() != 0 {
@@ -238,8 +345,8 @@ func TestAliasRefusesASwallowedFlag(t *testing.T) {
 		{"restart api", "--manifest-dir", "--dry-run", ".", flagValueText("--manifest-dir", "--dry-run")},
 		{"server drain s1", "--manifest-dir", "--dry-run", ".", flagValueText("--manifest-dir", "--dry-run")},
 		{"secret import", "--manifest-dir", "--replace", ".", flagValueText("--manifest-dir", "--replace")},
-		// These read commands take no --manifest-dir of their own, and say so.
-		{"logs api", "--manifest-dir", "--follow", ".", "unknown flag --manifest-dir\n"},
+		{"logs api", "--manifest-dir", "--follow", ".", flagValueText("--manifest-dir", "--follow")},
+		{"restart api", "--manifest-dir", "--help", ".", flagValueText("--manifest-dir", "--help")},
 	} {
 		t.Run(tc.definition+" "+tc.flag, func(t *testing.T) {
 			_, reached := flagValueFixture(t)
@@ -256,23 +363,42 @@ func TestAliasRefusesASwallowedFlag(t *testing.T) {
 	}
 }
 
+// serverAliasFixture returns a manifest folder per SSH destination, each with the alias hold, and the destinations reached.
+func serverAliasFixture(t *testing.T, definition string) (manifestFor func(host string) string, hosts *[]string) {
+	t.Helper()
+	flagValueFixture(t)
+	hosts = new([]string)
+	newSetupRunner = func(host string, _ bool) (setup.Runner, error) {
+		*hosts = append(*hosts, host)
+		return nil, errors.New("no server in this test")
+	}
+	return func(host string) string {
+		return writeAliasDir(t, aliasManifest+"  hold: "+definition+"\nservers:\n  s1:\n    ssh: "+host+"\n    address: 10.0.0.1\n")
+	}, hosts
+}
+
 // The directory given to an alias of server drain, activate or remove is the one it reads, not the working directory's.
 func TestAliasPassesTheManifestDirToServerCommands(t *testing.T) {
 	for _, action := range []string{"drain", "activate", "remove"} {
 		t.Run(action, func(t *testing.T) {
-			flagValueFixture(t)
-			var hosts []string
-			newSetupRunner = func(host string, _ bool) (setup.Runner, error) {
-				hosts = append(hosts, host)
-				return nil, errors.New("no server in this test")
-			}
-			manifestFor := func(host string) string {
-				return writeAliasDir(t, aliasManifest+"  hold: server "+action+" s1\nservers:\n  s1:\n    ssh: "+host+"\n    address: 10.0.0.1\n")
-			}
+			manifestFor, hosts := serverAliasFixture(t, "server "+action+" s1")
 			t.Chdir(manifestFor("ops@working"))
 			code, out, errs := runCLI("hold", "-e", "dev", "--manifest-dir", manifestFor("ops@given"))
-			if code != 1 || out != "" || errs != "no server in this test\n" || !slices.Equal(hosts, []string{"ops@given"}) {
-				t.Errorf("exit %d, stdout %q, stderr %q, connected to %q", code, out, errs, hosts)
+			if code != 1 || out != "" || errs != "no server in this test\n" || !slices.Equal(*hosts, []string{"ops@given"}) {
+				t.Errorf("exit %d, stdout %q, stderr %q, connected to %q", code, out, errs, *hosts)
+			}
+		})
+	}
+}
+
+// An alias whose text ends in --manifest-dir would take the next word as the directory.
+func TestServerAliasRefusesADirectoryItWasNotLoadedFrom(t *testing.T) {
+	for _, action := range []string{"drain", "activate", "remove"} {
+		t.Run(action, func(t *testing.T) {
+			manifestFor, hosts := serverAliasFixture(t, "server "+action+" s1 --manifest-dir")
+			code, out, errs := runCLI("hold", "-e", "dev", "--manifest-dir", manifestFor("ops@chosen"), manifestFor("ops@other"))
+			if code != 1 || out != "" || errs != "alias hold targets a different manifest directory than the one used to load it\n" || len(*hosts) != 0 {
+				t.Errorf("exit %d, stdout %q, stderr %q, connected to %q", code, out, errs, *hosts)
 			}
 		})
 	}

@@ -35,7 +35,7 @@ func nodeArgs(args []string) (config string, help bool, refusal string) {
 		case args[i] == "--config" && config == "" && i+1 < len(args) && args[i+1] != "" && args[i+1] != "--":
 			i++
 			config = args[i]
-			if refusal := agentclient.FlagValueRefusal("--config", config, func(word string) bool { return word == "--config" }); refusal != "" {
+			if refusal := agentclient.FlagValueRefusal("--config", config); refusal != "" {
 				return "", false, refusal
 			}
 		default:

@@ -72,7 +72,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 				return agentclient.RefuseUsage(stderr, fmt.Sprintf("missing value for %s", args[i]), mcpUsage)
 			}
 			i++
-			if refusal := agentclient.FlagValueRefusal(args[i-1], args[i], func(word string) bool { return slices.Contains(flags, word) }); refusal != "" {
+			if refusal := agentclient.FlagValueRefusal(args[i-1], args[i]); refusal != "" {
 				return agentclient.RefuseUsage(stderr, refusal, mcpUsage)
 			}
 			switch args[i-1] {

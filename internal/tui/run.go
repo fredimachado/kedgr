@@ -45,7 +45,7 @@ func runWithUI(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 				return agentclient.RefuseUsage(stderr, fmt.Sprintf("missing value for %s", args[i]), usage)
 			}
 			i++
-			if refusal := agentclient.FlagValueRefusal(args[i-1], args[i], func(word string) bool { return slices.Contains(flags, word) }); refusal != "" {
+			if refusal := agentclient.FlagValueRefusal(args[i-1], args[i]); refusal != "" {
 				return agentclient.RefuseUsage(stderr, refusal, usage)
 			}
 			switch args[i-1] {

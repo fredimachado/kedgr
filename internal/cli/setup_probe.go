@@ -18,6 +18,18 @@ import (
 	"kedgr/internal/setup"
 )
 
+func setupProbeFlagSet(command string, listen, scopeName *string, timeout *time.Duration) *flag.FlagSet {
+	flags := flag.NewFlagSet("setup-probe", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.StringVar(listen, "listen", "", "")
+	if command == "health" {
+		flags.DurationVar(timeout, "timeout", 0, "")
+	} else {
+		flags.StringVar(scopeName, "scope", "", "")
+	}
+	return flags
+}
+
 func runSetupProbe(args []string, stdin io.Reader, out, errout io.Writer) int {
 	if len(args) == 1 && args[0] == "version" {
 		if _, err := fmt.Fprintln(out, "kedgr-setup-probe/2"); err != nil {
@@ -31,21 +43,14 @@ func runSetupProbe(args []string, stdin io.Reader, out, errout io.Writer) int {
 		return 2
 	}
 
-	flags := flag.NewFlagSet("setup-probe", flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	listen := flags.String("listen", "", "")
+	var listen, scopeName string
 	var timeout time.Duration
-	var scopeName string
-	if args[0] == "health" {
-		flags.DurationVar(&timeout, "timeout", 0, "")
-	} else {
-		flags.StringVar(&scopeName, "scope", "", "")
-	}
+	flags := setupProbeFlagSet(args[0], &listen, &scopeName, &timeout)
 	if err := parseFlagSet(flags, args[1:]); err != nil || flags.NArg() != 0 {
 		fmt.Fprintln(errout, "setup-probe: invalid arguments")
 		return 2
 	}
-	ip, port, err := setup.ParseListen(*listen)
+	ip, port, err := setup.ParseListen(listen)
 	if err != nil {
 		fmt.Fprintln(errout, "setup-probe: invalid listen address")
 		return 2

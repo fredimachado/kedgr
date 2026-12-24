@@ -185,7 +185,7 @@ type commandFlags struct {
 	pos, command, given, versions []string
 	contexts                      []string
 	help                          bool
-	// swallowed is the refusal of the first value that is a flag of the command. It is not an error of the parse, because
+	// swallowed is the refusal of the first value that is a flag. It is not an error of the parse, because
 	// help wins over it.
 	swallowed string
 	// selection is the shared resolver's result for deploy and apply with --context, kept so a local source failure names
@@ -261,7 +261,7 @@ func parseDeploymentArgs(cmd string, args []string) (commandFlags, error) {
 			i++
 			v := args[i]
 			if f.swallowed == "" {
-				f.swallowed = agentclient.FlagValueRefusal(a, v, func(word string) bool { return isChangeFlag(cmd, word) })
+				f.swallowed = agentclient.FlagValueRefusal(a, v)
 			}
 			if a == "--context" && v == "--" {
 				return f, agentclient.UsageError("--context requires PROJECT/ENV")
@@ -469,14 +469,6 @@ func refusedFlag(cmd string, f commandFlags) (flag, key string) {
 		}
 	}
 	return "", key
-}
-
-// isChangeFlag reports whether word is a flag of any form of cmd, such as secret set and secret import. The forms count
-// together because an operator can type a flag that only another form reads, and it must not be lost either.
-func isChangeFlag(cmd, word string) bool {
-	return slices.ContainsFunc(changeHelpKeys(cmd, nil), func(key string) bool {
-		return slices.Contains(changeFlags[key], canonicalFlag(word))
-	})
 }
 
 func contextChangeKey(cmd string, f commandFlags) (string, error) {
