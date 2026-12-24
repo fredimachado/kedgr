@@ -61,6 +61,10 @@
 - A dry run or a check goes as far as the real run can without changing
   anything, including its questions to the remote side. One that stops
   earlier reports success for a run that must fail.
+- Give a check's parameter no value that turns the check off: an expected
+  length of 0 fails or is refused, so a caller that forgets the value gets an
+  error instead of no protection (#921). `stdinLengthCheck` in
+  `internal/setup` emits its test for every value.
 - Give fixed UI guidance. Avoid generated shell commands because shells
   quote differently, trailing text breaks a copy, and a generated command can
   replace a working entry.
@@ -72,6 +76,13 @@
   `io.ErrUnexpectedEOF`.
   `TestAttachEndsCleanlyBetweenFrames` and
   `TestAttachReportsAStreamCutInsideAPayload` check those two endings.
+
+## Paths
+
+- To decide whether a file is inside a folder, resolve its links, then compare
+  each parent with the folder by `os.SameFile`, as `below` in
+  `internal/agentclient` does. Comparing the path text fails through a
+  directory junction or a link (#898).
 
 ## Streams
 
@@ -89,6 +100,10 @@
 
 - Collapse repeated identical Docker inspect entries before judging the
   result. Docker 28 can report the same published binding twice.
+- A guard that decodes a Docker request uses the types Docker uses, pointers
+  included. Go merges repeated JSON objects, and a `null` between them resets a
+  pointer but leaves a struct unchanged, so a struct guard can read as
+  read-only a mount that Docker mounts writable (#919).
 - Resolve a Compose app's host from its placement for both discovery and
   use. Test local and remote placement. If the remote host cannot be read,
   report the lookup failure instead of consulting the agent's daemon.

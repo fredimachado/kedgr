@@ -63,6 +63,9 @@ relative to the repository root unless linked.
 
 - Repeat the full checks after every rebase, even without a text conflict,
   because a sibling change can break callers without editing the same lines.
+  If you waited for a commit, first confirm the rebased branch holds it
+  (`git merge-base --is-ancestor <sha> HEAD`), because a fetch right after a
+  merge can still return the old `main` (#925).
 - Run `go test ./...` on both Windows and Linux. Check formatting including
   `third_party/` on a Linux checkout or rely on CI for formatting. Windows
   CRLF line endings make `gofmt -l` misleading. Use `-count=1` for Windows
