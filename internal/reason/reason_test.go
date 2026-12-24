@@ -456,6 +456,7 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"handoff.app_not_running", "an app of the environment is not running on this server", "", true},
 	{"handoff.purge_state", "the move holds no completion here", "", true},
 	{"handoff.purge_volume_failed", "a volume of the moved copy could not be removed: run kedgr migrate --cleanup again", "run kedgr migrate --cleanup again", true},
+	{"handoff.purge_interrupted", "the purge of the moved volumes was interrupted: run kedgr migrate --cleanup again", "run kedgr migrate --cleanup again", true},
 	{"handoff.one_server_only", "kedgr migrate moves an environment whose cluster has one server", "", true},
 
 	{"runtime.previous_update_unsettled", "deadline exceeded before the previous service update settled", "", false},

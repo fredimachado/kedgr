@@ -4,7 +4,8 @@
 # --abort and --cleanup removes it, a finished move carries the images by digest, the volumes, the secret
 # and the history, a second run finds the move done, and --cleanup removes the old copy, including A's stopped hook
 # container and the empty directories. Then the environment moves back,
-# that move is cut after the new server sealed it, the new server's key is rotated twice, and the retry finishes it.
+# that move is cut after the new server sealed it, the new server's key is rotated twice, and the retry finishes it. The
+# last cleanup first fails on a volume in use, which leaves the copy, and then removes it.
 set -euo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -677,7 +678,27 @@ read_notes "$server_a" seed.bin > "$private/served" && cmp -s "$private/notes-se
 assert_no_compose_drift "$cfg" "after move back to A"
 pass "B accepted A's seal after two key rotations, and A serves the seeds and images with no Compose drift"
 
-# 10. --cleanup on B purges the second move's copy.
+# 10. A volume that a container uses fails the purge, which is an operation of B's agent, and B's copy stays. The container
+# has none of Kedgr's labels, so cleanup does not remove it.
+holder="$PROJECT-$ENVN-purge-holder"
+holder_id=$(inside "$server_b" docker create --pull never --name "$holder" --entrypoint true -v "$data_volume:/hold" "$img_a" </dev/null) ||
+  die "could not hold $data_volume on B"
+[ -n "$holder_id" ] || die "the container that holds $data_volume has no ID"
+migrate cleanup-held --cleanup --host "ops@$server_b"
+[ "$code" -eq 1 ] && [ "$(stopped_at cleanup-held)" = purge ] || die "the cleanup of a held volume: exit $code, stopped at $(stopped_at cleanup-held)"
+[ "$(step_detail cleanup-held purge)" = "agent returned HTTP 400: a volume of the moved copy could not be removed: run kedgr migrate --cleanup again" ] ||
+  die "the cleanup of a held volume reported: $(step_detail cleanup-held purge)"
+purges=$(curl_local --fail --header @- "http://$ip_b:7710/v1/projects/$PROJECT/environments/$ENVN/history" \
+  < <(printf 'Authorization: Bearer %s\n' "$admin_token")) || die "could not read B's operations"
+jq -e '[.[] | select(.kind == "handoff_purge") | .state] == ["failed"]' <<<"$purges" >/dev/null || die "B did not record one failed purge: $purges"
+volumes=$(listing "$server_b" volumes volume ls -q)
+grep -Fxq -- "$data_volume" <<<"$volumes" || die "B lost the held volume"
+has_entry "$server_b" /var/lib/kedgr/environments "$PROJECT" || die "the failed cleanup removed B's state"
+[ "$(handoff "$ip_b" | jq -r '.attempt + " " + .phase')" = "$attempt2 moved" ] || die "the failed cleanup changed B's move"
+inside "$server_b" docker rm "$holder_id" >/dev/null </dev/null || die "could not remove $holder"
+pass "a purge that fails is a recorded operation and leaves B's copy"
+
+# --cleanup on B, run again, purges the second move's copy.
 migrate cleanup-b --cleanup --host "ops@$server_b"
 [ "$code" -eq 0 ] || die "the cleanup of B exited $code: $(jq -c '[.steps[] | select(.status == "failed")]' "$private/cleanup-b.json")"
 volumes=$(listing "$server_b" volumes volume ls -q)

@@ -1174,7 +1174,7 @@ func TestAdmitRefusedWhileClosed(t *testing.T) {
 					t.Fatalf("admit %s = %v, closed %t", kind, err, row.closed)
 				}
 			}
-			for _, kind := range []string{"park", "handoff_pull"} {
+			for _, kind := range []string{"park", "handoff_pull", "handoff_purge"} {
 				if err := admit(kind); err != nil {
 					t.Fatalf("admit %s = %v", kind, err)
 				}

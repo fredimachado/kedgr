@@ -450,6 +450,7 @@ var reviewedConvergenceFunctions = []string{
 	"kedgr/internal/deploy.Controller.Admit",
 	// Handoff/workloads dispatch.
 	"kedgr/internal/deploy.Controller.HandoffPull",
+	"kedgr/internal/deploy.Controller.HandoffPurge",
 	"kedgr/internal/deploy.Controller.HandoffStart",
 	// Ingress status.
 	"kedgr/internal/deploy.Controller.IngressStatus",

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -699,6 +700,173 @@ func TestCleanupRefusesAVolumeWithoutAnOutcome(t *testing.T) {
 	})
 }
 
+// pollAtOnce takes the wait between two reads of an operation out of the test.
+func pollAtOnce(t *testing.T) {
+	t.Helper()
+	poll := operationPoll
+	operationPoll = 0
+	t.Cleanup(func() { operationPoll = poll })
+}
+
+// purgeRequests are the agent's requests from the purge on.
+func (h *cleanupHarness) purgeRequests() []string {
+	h.t.Helper()
+	calls := h.agent.requests()
+	at := slices.Index(calls, "POST handoff/purge")
+	if at < 0 {
+		h.t.Fatalf("no purge was sent: %q", calls)
+	}
+	return calls[at:]
+}
+
+// stoppedAtPurge checks that a cleanup stopped at its purge with want, and that the old copy is untouched.
+func (h *cleanupHarness) stoppedAtPurge(want string) {
+	h.t.Helper()
+	code, r := h.run()
+	if code != 1 || r.StoppedAt != "purge" || failure(r) != "purge: "+want {
+		h.t.Fatalf("exit %d, stopped at %q, failure %q, want %q", code, r.StoppedAt, failure(r), want)
+	}
+	if m := h.serverSnapshot(); !strings.Contains(m, "mutations []") || !strings.Contains(m, "db true") {
+		h.t.Fatalf("the server changed without a finished purge: %s", m)
+	}
+}
+
+// A purge that takes long answers 202, and cleanup waits for its operation: it reads the kept volumes, and removes the
+// state, only after the operation succeeded. A purge that failed stops cleanup with the agent's reason (#462).
+func TestCleanupWaitsForPurge(t *testing.T) {
+	pollAtOnce(t)
+	read := "GET operations/" + purgeOperation
+	for _, last := range []bool{false, true} {
+		t.Run(fmt.Sprintf("last=%v", last), func(t *testing.T) {
+			h := newCleanupHarness(t, last)
+			h.agent.purgeReads = 3
+			code, r := h.run()
+			if code != 0 || !slices.Contains(r.Messages, "volume shop-dev-cache "+cleanupKeptVolume) {
+				t.Fatalf("exit %d, messages %q, %s", code, r.Messages, failure(r))
+			}
+			if got, want := h.purgeRequests(), []string{"POST handoff/purge", read, read, read, "GET handoff"}; !slices.Equal(got, want) {
+				t.Fatalf("requests %q, want %q", got, want)
+			}
+			h.converged(last)
+		})
+	}
+	t.Run("one line for a person", func(t *testing.T) {
+		h := newCleanupHarness(t, false)
+		h.agent.purgeReads = 3
+		code, out, errout := h.runText()
+		if code != 0 || strings.Count(out, "removed the volumes the move copied") != 1 || strings.Contains(out+errout, purgeOperation) {
+			t.Fatalf("exit %d, out %q, errout %q", code, out, errout)
+		}
+	})
+	const reason = "a volume of the moved copy could not be removed: run kedgr migrate --cleanup again"
+	for _, tc := range []struct {
+		name, err, reason, want string
+	}{
+		{"failed with a reason", "operation failed", reason, reason},
+		{"failed with a reason that holds the token", "operation failed", "refused for secret-token", "refused for [redacted]"},
+		{"failed with a reason that is not printable", "operation failed", "bad\x1b[2J", "operation failed"},
+		{"failed with no text", "", "", errOperationFailed.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCleanupHarness(t, false)
+			h.agent.purgeReads = 2
+			h.agent.purgeEnd = &api.Operation{ID: purgeOperation, Kind: "handoff_purge", State: "failed", Error: tc.err, Reason: tc.reason}
+			h.stoppedAtPurge(tc.want)
+			if got, want := h.purgeRequests(), []string{"POST handoff/purge", read, read}; !slices.Equal(got, want) {
+				t.Fatalf("requests %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// Only the agent's 204, or its 202 for an operation that then succeeds, shows that the purge finished. Any other success
+// stops cleanup before it removes anything.
+func TestCleanupRefusesAnUnconfirmedPurge(t *testing.T) {
+	pollAtOnce(t)
+	id, events := purgeAccepted.OperationID, purgeAccepted.EventsURL
+	valid := fmt.Sprintf(`{"operation_id":%q,"events_url":%q}`, id, events)
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"200", 200, valid},
+		{"201", 201, valid},
+		{"205", 205, ""},
+		{"a page", 202, "<html>accepted</html>"},
+		{"nothing", 202, ""},
+		{"null", 202, "null"},
+		{"an empty object", 202, "{}"},
+		{"a list", 202, "[" + valid + "]"},
+		{"two objects", 202, valid + valid},
+		{"no operation", 202, fmt.Sprintf(`{"events_url":%q}`, events)},
+		{"no events", 202, fmt.Sprintf(`{"operation_id":%q}`, id)},
+		{"a null operation", 202, fmt.Sprintf(`{"operation_id":null,"events_url":%q}`, events)},
+		{"a number", 202, fmt.Sprintf(`{"operation_id":7,"events_url":%q}`, events)},
+		{"another case", 202, fmt.Sprintf(`{"Operation_ID":%q,"events_url":%q}`, id, events)},
+		{"a repeated member", 202, fmt.Sprintf(`{"operation_id":%q,"operation_id":%q,"events_url":%q}`, id, id, events)},
+		{"an extra member", 202, fmt.Sprintf(`{"operation_id":%q,"events_url":%q,"done":true}`, id, events)},
+		{"an ID the agent never makes", 202, `{"operation_id":"op1","events_url":"/v1/projects/shop/environments/dev/operations/op1/events"}`},
+		{"another operation's events", 202, fmt.Sprintf(`{"operation_id":%q,"events_url":"/v1/projects/shop/environments/dev/operations/op1/events"}`, id)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCleanupHarness(t, false)
+			h.agent.ops[purgeOperation] = api.Operation{ID: purgeOperation, Kind: "handoff_purge", State: "succeeded"}
+			h.agent.purgeRaw = func(w http.ResponseWriter) {
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body) //nolint:errcheck // The client reports a broken answer.
+			}
+			h.stoppedAtPurge("the agent did not confirm that it removed the volumes the move copied: run kedgr migrate --cleanup again")
+			if got := h.purgeRequests(); len(got) != 1 {
+				t.Fatalf("requests %q, want nothing after the purge", got)
+			}
+		})
+	}
+}
+
+// Both mixed pairs work. An agent from before the operation answers 204, and nothing is polled. A released CLI takes any
+// success, so also a 202, for a finished purge and reads the kept volumes at once: that read refuses a move that is not
+// cleared yet, before either removal path starts, and takes one that is.
+func TestCleanupPurgeCompatibility(t *testing.T) {
+	t.Run("old agent", func(t *testing.T) {
+		h := newCleanupHarness(t, false)
+		if code, r := h.run(); code != 0 {
+			t.Fatalf("exit %d, %s", code, failure(r))
+		}
+		if got, want := h.purgeRequests(), []string{"POST handoff/purge", "GET handoff"}; !slices.Equal(got, want) {
+			t.Fatalf("requests %q, want %q", got, want)
+		}
+		h.converged(false)
+	})
+	for _, at := range []string{"removing", "every volume done", "cleared"} {
+		t.Run("released CLI, "+at, func(t *testing.T) {
+			cleared := at == "cleared"
+			h := newCleanupHarness(t, false)
+			h.agent.purgeReads = 1
+			a := h.agent.agent()
+			c := &cleanupRun{agent: func(string) (handoffAgent, error) { return a, nil }}
+			// v3.3.1 sends the purge with call, which refuses no success.
+			if err := a.call(t.Context(), http.MethodPost, "handoff/purge", "", api.HandoffAttempt{Attempt: cleanupAttempt}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if at != "removing" {
+				h.agent.locked(h.agent.clearPurged)
+			}
+			if at == "every volume done" {
+				h.agent.locked(func() { h.agent.row.Phase = "moved" })
+			}
+			found := setup.CleanupCopy{TargetCopy: setup.TargetCopy{Probe: state.HandoffProbe{Handoff: state.Handoff{Attempt: cleanupAttempt}}}}
+			kept, err := c.keptVolumes(t.Context(), found)
+			if cleared && (err != nil || !slices.Equal(kept, []string{"shop-dev-cache"})) {
+				t.Fatalf("kept volumes %q %v, want the replaced one", kept, err)
+			}
+			if !cleared && (err == nil || err.Error() != cleanupKeptUnknown) {
+				t.Fatalf("kept volumes %q %v during the purge, want them refused", kept, err)
+			}
+		})
+	}
+}
+
 // tokenRefusedText is what cleanup says when the old server refuses the token, with the harness entry's variable.
 const tokenRefusedText = "the old server does not accept the token of the local CLI configuration: it knows only tokens from before the move. " +
 	"For this command only, set CLEANUP_TOKEN to an admin token from before the move (the variable is read before the credential store), " +
@@ -718,6 +886,9 @@ func TestCleanupNamesARefusedToken(t *testing.T) {
 		}, "agent returned HTTP %d: refused"},
 		{"the purge", "purge", func(h *cleanupHarness, status int) {
 			h.agent.refused = map[string]int{"POST handoff/purge": status}
+		}, "agent returned HTTP %d: refused"},
+		{"the purge's operation", "purge", func(h *cleanupHarness, status int) {
+			h.agent.purgeReads, h.agent.refused = 1, map[string]int{"GET operations/" + purgeOperation: status}
 		}, "agent returned HTTP %d: refused"},
 		{"the kept volumes after the purge", "purge", func(h *cleanupHarness, status int) {
 			purged := h.agent.onPurge

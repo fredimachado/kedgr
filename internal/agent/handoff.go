@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -95,6 +97,10 @@ func (rt *routeRuntime) handleHandoffStatus(call routeCall) {
 		// The volumes a move leaves stay on the source, so they are read live there in every phase (review S2-F23).
 		if h.Side == state.HandoffSource {
 			stays, err := d.HandoffStays(ctx, apps, vols)
+			if errors.Is(err, deploy.ErrPurgeRunning) {
+				writeAPIError(w, err)
+				return
+			}
 			if err != nil {
 				writeError(w, 503, "unavailable", "the volumes could not be read")
 				return
@@ -368,7 +374,9 @@ func (rt *routeRuntime) handleActivate(call routeCall, read readRouteBody[api.Ha
 }
 
 // handlePurge removes, on a moved source whose completion is stored, the volumes the move copied, then clears the move
-// (plan-39 N39-7). A volume someone made since under a recorded name is kept, and GET handoff shows it as foreign.
+// (plan-39 N39-7). A volume someone made since under a recorded name is kept, and GET handoff shows it as foreign. Docker
+// can take minutes to delete a volume, so the purge is an operation that goes on when the request ends. One that ends
+// within purgeAnswer answers here, as an agent without the operation does; a longer one answers 202 with the operation.
 func (rt *routeRuntime) handlePurge(call routeCall, read readRouteBody[api.HandoffAttempt]) {
 	w := call.w
 	body, err := read()
@@ -376,12 +384,45 @@ func (rt *routeRuntime) handlePurge(call routeCall, read readRouteBody[api.Hando
 		writeError(w, 400, "bad_request", "invalid request")
 		return
 	}
-	if err := rt.d.PurgeHandoff(call.r.Context(), call.stateActor(), body.Attempt); err != nil {
+	req := deploy.Request{DeployRequest: api.DeployRequest{RequestID: rand.Text()}}.InRun(call.run)
+	op, err := rt.d.HandoffPurge(call.r.Context(), call.actor, req, body.Attempt)
+	if err != nil {
 		operationError(w, err)
 		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	ctx, cancel := context.WithTimeout(call.r.Context(), purgeAnswer)
+	defer cancel()
+	tick := time.NewTicker(purgePoll)
+	defer tick.Stop()
+	for {
+		now, err := rt.d.Store.Operation(ctx, op.ID)
+		switch {
+		case ctx.Err() != nil && (err != nil || now.State == "running"):
+			rt.writeAccepted(call, op)
+			return
+		case err != nil:
+			writeError(w, 503, "state_unavailable", "state unavailable")
+			return
+		case now.State == "succeeded":
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case now.State != "running":
+			writeAPIError(w, api.OperationFailure(cmp.Or(publicOperationReason(now), safeOperationError(now), "operation failed"), nil))
+			return
+		}
+		select {
+		case <-ctx.Done():
+		case <-tick.C:
+		}
+	}
 }
+
+// purgeAnswer is how long POST handoff/purge waits for its operation, and purgePoll how often it reads it. The CLI gives
+// up on an answer after 20 seconds.
+const (
+	purgeAnswer = 10 * time.Second
+	purgePoll   = 100 * time.Millisecond
+)
 
 // handleSeal seals and stores an arrived target's completion, or returns the one stored for the attempt (amendments A8-6,
 // A8-10, A8-13).

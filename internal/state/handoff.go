@@ -78,8 +78,8 @@ func (h Handoff) Completed() bool {
 	return len(h.Completion) != 0 && h.CompletionAttempt == h.Attempt && h.CompletionFrom == h.From && h.CompletionTo == h.To
 }
 
-// Closed reports a phase in which no service worker runs and only the handoff routes and the park and handoff_pull
-// operations change the environment.
+// Closed reports a phase in which no service worker runs and only the handoff routes and the park, handoff_pull and
+// handoff_purge operations change the environment.
 func (h Handoff) Closed() bool {
 	switch h.Phase {
 	case HandoffStopping, HandoffParked, HandoffMoved, HandoffCleared:
@@ -176,11 +176,11 @@ func (h Handoff) gate(ok bool) error {
 	return nil
 }
 
-// admission is the gate for admitting an operation of kind. The move's own operations pass: park and handoff_pull in any
-// phase, and handoff_start (amendment A8-5) in any open one. Every other kind meets the gate.
+// admission is the gate for admitting an operation of kind. The move's own operations pass: park, handoff_pull and
+// handoff_purge in any phase, and handoff_start (amendment A8-5) in any open one. Every other kind meets the gate.
 func (h Handoff) admission(ok bool, kind string) error {
 	switch kind {
-	case "park", "handoff_pull":
+	case "park", "handoff_pull", "handoff_purge":
 		return nil
 	case "handoff_start":
 		if ok && h.Closed() {

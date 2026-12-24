@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"kedgr/internal/api"
@@ -1222,6 +1223,227 @@ func TestPurgeRoute(t *testing.T) {
 	}
 	if h, _, err := f.s.Handoff(t.Context()); err != nil || h.Phase != state.HandoffCleared {
 		t.Fatalf("source %+v %v, want it cleared", h, err)
+	}
+}
+
+// purgeVolumes is the Docker of a moved source. Its remove and inspect, when set, run before the call they name, and their
+// error is the call's answer.
+type purgeVolumes struct {
+	transferEngine
+	remove, inspect func(context.Context) error
+}
+
+func (e *purgeVolumes) RemoveVolume(ctx context.Context, name string) error {
+	if e.remove != nil {
+		if err := e.remove(ctx); err != nil {
+			return err
+		}
+	}
+	return e.transferEngine.RemoveVolume(ctx, name)
+}
+
+func (e *purgeVolumes) InspectVolume(ctx context.Context, name string) (engine.VolumeInfo, error) {
+	if e.inspect != nil {
+		if err := e.inspect(ctx); err != nil {
+			return engine.VolumeInfo{}, err
+		}
+	}
+	return e.transferEngine.InspectVolume(ctx, name)
+}
+
+func (e *purgeVolumes) ProjectVolumes(ctx context.Context, project string) ([]string, error) {
+	return moveInventoryEngine{}.ProjectVolumes(ctx, project)
+}
+
+func (e *purgeVolumes) ComposeContainers(ctx context.Context, project string) ([]engine.ComposeContainer, error) {
+	return moveInventoryEngine{}.ComposeContainers(ctx, project)
+}
+
+const purgeBody = `{"attempt":"00112233445566ff"}`
+
+// newPurgeRoute is a moved source that holds the new server's completion and the one volume the move copied.
+func newPurgeRoute(t *testing.T) (*approvalFixture, *purgeVolumes) {
+	t.Helper()
+	f := newApprovalFixture(t, false, nil)
+	if err := f.s.AddClaims(t.Context(), []state.Claim{{Kind: state.ClaimVolume, Name: movedVolume}}); err != nil {
+		t.Fatal(err)
+	}
+	row := state.Handoff{Phase: state.HandoffMoved, Side: state.HandoffSource, Attempt: "00112233445566ff", From: "10.0.0.1:7443", To: "10.0.0.2:7443", Since: time.Now(),
+		Completion: []byte("sealed"), CompletionAttempt: "00112233445566ff", CompletionFrom: "10.0.0.1:7443", CompletionTo: "10.0.0.2:7443"}
+	if err := f.s.SetHandoffForTest(t.Context(), row); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.SetHandoffVolumeForTest(t.Context(), state.HandoffVolume{Name: movedVolume, Labels: movedLabels, Created: movedCreated}); err != nil {
+		t.Fatal(err)
+	}
+	docker := newHandoffDocker()
+	docker.put(movedVolume, movedPayload, movedLabels)
+	e := &purgeVolumes{transferEngine: transferEngine{docker: docker}}
+	f.ctrl.Engine, f.ctrl.Hosts = e, hostOf(e)
+	return f, e
+}
+
+// purgeEnded waits for the worker of the purge id and checks that it succeeded, removed the volume and cleared the move.
+func (f *approvalFixture) purgeEnded(id string, docker *handoffDocker) {
+	f.t.Helper()
+	if err := f.ctrl.Drain(context.Background()); err != nil {
+		f.t.Fatal(err)
+	}
+	if op, err := f.s.Operation(context.Background(), id); err != nil || op.Kind != "handoff_purge" || op.State != "succeeded" {
+		f.t.Fatalf("operation %+v %v, want a succeeded handoff_purge", op, err)
+	}
+	if _, held := docker.volume(movedVolume); held {
+		f.t.Fatal("the purge left the volume")
+	}
+	if h, _, err := f.s.Handoff(context.Background()); err != nil || h.Phase != state.HandoffCleared {
+		f.t.Fatalf("source %+v %v, want it cleared", h, err)
+	}
+}
+
+// POST handoff/purge waits ten seconds for its operation: a purge that ends by then answers as it always did, 204 or its
+// refusal, and a longer one answers 202 with the operation, which goes on when the request ends (#462).
+func TestPurgeRouteAnswersForItsOperation(t *testing.T) {
+	t.Run("ends in time", func(t *testing.T) {
+		f, e := newPurgeRoute(t)
+		e.docker.removeDelay = 9 * time.Second
+		synctest.Test(t, func(t *testing.T) {
+			if w := f.call("POST", "/handoff/purge", apAdminToken, purgeBody); w.Code != http.StatusNoContent || w.Body.Len() != 0 {
+				t.Fatalf("purge = %d %s, want 204", w.Code, w.Body)
+			}
+			ops, err := f.s.EnvironmentHistory(t.Context())
+			if err != nil || len(ops) != 1 {
+				t.Fatalf("operations %+v %v, want the purge", ops, err)
+			}
+			f.purgeEnded(ops[0].OperationID, e.docker)
+		})
+	})
+	t.Run("fails in time", func(t *testing.T) {
+		f, e := newPurgeRoute(t)
+		e.remove = func(context.Context) error { return errors.New("private docker detail") }
+		synctest.Test(t, func(t *testing.T) {
+			w := f.call("POST", "/handoff/purge", apAdminToken, purgeBody)
+			var got struct{ Code, Message string }
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusBadRequest || got.Code != string(api.CodeOperationFailed) ||
+				got.Message != "a volume of the moved copy could not be removed: run kedgr migrate --cleanup again" {
+				t.Fatalf("purge = %d %s, want the volume's refusal", w.Code, w.Body)
+			}
+			ops, err := f.s.EnvironmentHistory(t.Context())
+			if err != nil || len(ops) != 1 || ops[0].Kind != "handoff_purge" || ops[0].State != "failed" {
+				t.Fatalf("operations %+v %v, want one failed handoff_purge", ops, err)
+			}
+		})
+	})
+	for _, tc := range []struct {
+		name     string
+		leaves   time.Duration // when the client goes away
+		answered time.Duration
+	}{
+		{"takes longer", time.Hour, 10 * time.Second},
+		{"the client goes away", 3 * time.Second, 3 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, e := newPurgeRoute(t)
+			e.docker.removeDelay = 90 * time.Second
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), tc.leaves)
+				defer cancel()
+				start := time.Now()
+				w := f.callWithContext(ctx, "POST", "/handoff/purge", apAdminToken, purgeBody)
+				var accepted api.OperationAccepted
+				if err := json.Unmarshal(w.Body.Bytes(), &accepted); err != nil || w.Code != http.StatusAccepted || time.Since(start) != tc.answered {
+					t.Fatalf("purge = %d %s after %v, want 202 after %v", w.Code, w.Body, time.Since(start), tc.answered)
+				}
+				active, err := f.s.Active(t.Context())
+				if err != nil || active.ID != accepted.OperationID || accepted.EventsURL != "/v1/projects/demo/environments/lab/operations/"+active.ID+"/events" {
+					t.Fatalf("accepted %+v, active %+v %v", accepted, active, err)
+				}
+				f.purgeEnded(active.ID, e.docker)
+			})
+		})
+	}
+	t.Run("the operation cannot be read", func(t *testing.T) {
+		f, e := newPurgeRoute(t)
+		e.remove = func(context.Context) error { return f.s.Close() }
+		synctest.Test(t, func(t *testing.T) {
+			if w := f.call("POST", "/handoff/purge", apAdminToken, purgeBody); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "state unavailable") {
+				t.Fatalf("purge = %d %s, want 503", w.Code, w.Body)
+			}
+			if err := f.ctrl.Drain(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+
+// Docker keeps an inspect of a volume waiting while it deletes that volume. GET handoff, which a cleanup run again reads
+// first, then says that the purge still runs. A volume that cannot be read for any other reason keeps its own answer.
+func TestHandoffStatusNamesARunningPurge(t *testing.T) {
+	const running = "an earlier purge of the moved volumes is still running: run kedgr migrate --cleanup again when it has finished"
+	f, e := newPurgeRoute(t)
+	status := func(t *testing.T) (int, string) {
+		t.Helper()
+		w := f.call("GET", "/handoff", apAdminToken, "")
+		var got struct{ Message string }
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatalf("GET handoff = %d %s", w.Code, w.Body)
+		}
+		return w.Code, got.Message
+	}
+	synctest.Test(t, func(t *testing.T) {
+		name := make(chan struct{}, 1) // Docker's lock on the volume's name
+		e.remove = func(ctx context.Context) error {
+			name <- struct{}{}
+			defer func() { <-name }()
+			<-time.After(90 * time.Second)
+			return nil
+		}
+		blocked := func(ctx context.Context) error {
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			select {
+			case name <- struct{}{}:
+				<-name
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		var reads atomic.Bool
+		e.inspect = func(ctx context.Context) error {
+			if reads.Load() {
+				return nil
+			}
+			return blocked(ctx)
+		}
+		w := f.call("POST", "/handoff/purge", apAdminToken, purgeBody)
+		var accepted api.OperationAccepted
+		if err := json.Unmarshal(w.Body.Bytes(), &accepted); err != nil || w.Code != http.StatusAccepted {
+			t.Fatalf("purge = %d %s", w.Code, w.Body)
+		}
+		start := time.Now()
+		if code, message := status(t); code != http.StatusConflict || message != running || time.Since(start) != 5*time.Second {
+			t.Fatalf("GET handoff during the removal = %d %q after %v, want 409 %q once the inspect gives up", code, message, time.Since(start), running)
+		}
+		if w := f.call("POST", "/handoff/purge", apAdminToken, purgeBody); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), running) {
+			t.Fatalf("a second purge = %d %s, want 409 %q", w.Code, w.Body, running)
+		}
+		// An inspect that Docker answers leaves the status as it is.
+		reads.Store(true)
+		if code, message := status(t); code != http.StatusOK {
+			t.Fatalf("GET handoff with a readable volume = %d %q", code, message)
+		}
+		reads.Store(false)
+		f.purgeEnded(accepted.OperationID, e.docker)
+	})
+	e.inspect = func(context.Context) error { return context.DeadlineExceeded }
+	if code, message := status(t); code != http.StatusServiceUnavailable || message != "the volumes could not be read" {
+		t.Fatalf("GET handoff with no purge = %d %q", code, message)
+	}
+	if _, _, err := f.s.Admit(t.Context(), state.Admission{RequestID: "park", ActorID: "admin", Kind: "park", PublicRequest: json.RawMessage(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if code, message := status(t); code != http.StatusServiceUnavailable || message != "the volumes could not be read" {
+		t.Fatalf("GET handoff during another operation = %d %q", code, message)
 	}
 }
 
