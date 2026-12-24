@@ -1,6 +1,7 @@
 package state
 
 import (
+	"os"
 	"sync"
 	"testing"
 
@@ -8,7 +9,8 @@ import (
 )
 
 // denyRead keeps the file at path from being opened until allow is called or the test ends: it holds a handle that shares
-// no access.
+// no access. It skips the test when this process can open the file anyway, because os.Open requests backup access and
+// Windows then ignores the missing share for a process with the backup privilege, as in an elevated Git Bash.
 func denyRead(t *testing.T, path string) (allow func()) {
 	t.Helper()
 	name, err := windows.UTF16PtrFromString(path)
@@ -25,5 +27,9 @@ func denyRead(t *testing.T, path string) (allow func()) {
 		}
 	})
 	t.Cleanup(allow)
+	if f, err := os.Open(path); err == nil {
+		f.Close()
+		t.Skip("a process with the backup privilege can open a file that another handle does not share")
+	}
 	return allow
 }
