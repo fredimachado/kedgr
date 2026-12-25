@@ -456,7 +456,7 @@ func (c *Client) checkCredentialReads(ctx context.Context, reads CredentialReads
 	}
 
 	if reads.Access {
-		_, accessErr := c.AccessInventory(ctx, accountID)
+		_, accessErr := c.AccessInventory(ctx, accountID, AccessSubject{})
 		switch {
 		case accessErr == nil:
 			checks = append(checks,

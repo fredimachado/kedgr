@@ -73,6 +73,22 @@ func (f *Fake) DeleteAccessApp(id string) bool {
 	return true
 }
 
+// OmitFromLists leaves fields out of every item in later list answers of kind, "apps" or "policies". Reads by ID keep them.
+func (f *Fake) OmitFromLists(kind string, fields ...string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.unlisted[kind] = fields
+}
+
+// listed is raw as an item of kind's list. The caller holds f.mu.
+func (f *Fake) listed(kind string, raw json.RawMessage) json.RawMessage {
+	obj := accessValue[map[string]json.RawMessage](raw)
+	for _, field := range f.unlisted[kind] {
+		delete(obj, field)
+	}
+	return accessJSON(obj)
+}
+
 func cloneAccess(src map[string]json.RawMessage) map[string]json.RawMessage {
 	dst := make(map[string]json.RawMessage, len(src))
 	for id, raw := range src {
@@ -201,7 +217,7 @@ func (f *Fake) accessPolicies(w http.ResponseWriter, r *http.Request, parts []st
 		}
 		results := make(map[string]json.RawMessage, len(f.policies))
 		for key := range f.policies {
-			results[key] = accessJSON(f.accessPolicyResult(key))
+			results[key] = f.listed("policies", accessJSON(f.accessPolicyResult(key)))
 		}
 		accessList(w, r, results)
 	case http.MethodPost, http.MethodPut:
@@ -310,7 +326,7 @@ func (f *Fake) accessApps(w http.ResponseWriter, r *http.Request, parts []string
 		}
 		results := make(map[string]json.RawMessage, len(f.apps))
 		for key := range f.apps {
-			results[key] = f.accessAppResult(key)
+			results[key] = f.listed("apps", f.accessAppResult(key))
 		}
 		accessList(w, r, results)
 	case http.MethodPost, http.MethodPut:

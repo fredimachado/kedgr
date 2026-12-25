@@ -52,6 +52,7 @@ type Fake struct {
 	providers    map[string]json.RawMessage
 	apps         map[string]json.RawMessage
 	policies     map[string]json.RawMessage
+	unlisted     map[string][]string // fields left out of list items, by Access collection
 
 	// tokenExpires is when the verify endpoints say the token expires. The zero time means no expiry.
 	tokenExpires time.Time
@@ -100,6 +101,7 @@ func New(token, accountID string) *Fake {
 		providers:    map[string]json.RawMessage{},
 		apps:         map[string]json.RawMessage{},
 		policies:     map[string]json.RawMessage{},
+		unlisted:     map[string][]string{},
 	}
 }
 

@@ -193,7 +193,7 @@ func cloudflareCheck(m *manifest.Manifest, env string, applied appliedAccount) f
 			return checkResult{notes: notes}
 		}
 		// Reads cannot show Write permission; the agent maps a refused first Access write to the permission it lacks.
-		_, err := cf.AccessInventory(ctx, account)
+		_, err := cf.AccessInventory(ctx, account, cloudflare.AccessSubject{})
 		switch {
 		case err == nil:
 			notes = append(notes, "checked: the token can read Cloudflare Access in account "+account)

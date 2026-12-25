@@ -229,6 +229,13 @@ func TestCheckManualCredentialReads(t *testing.T) {
 			ids = append(ids, e.fake.AddZone(fmt.Sprintf("zone%02d.example", i)))
 		}
 		first, last := ids[0], ids[59]
+		seedAccessPair(t, e.client, "seed.example")
+		e.fake.OmitFromLists("apps", "destinations", "policies")
+		e.fake.OmitFromLists("policies", "name")
+		e.mu.Lock()
+		e.requests = nil
+		e.mu.Unlock()
+		seeded := len(e.fake.Snapshot().Writes)
 		reads := cloudflare.CredentialReads{AccountID: "acct", ZoneIDs: []string{last, first, last}, Access: true}
 		if err := e.client.CheckManualCredential(ctx, reads, "shop-prod", retiringID); err != nil {
 			t.Fatal(err)
@@ -243,7 +250,7 @@ func TestCheckManualCredentialReads(t *testing.T) {
 		if want := "GET " + dnsPath(last) + "?name=zone59.example&per_page=100"; !e.sent(want) {
 			t.Errorf("no request %s", want)
 		}
-		if writes := e.fake.Snapshot().Writes; len(writes) != 0 {
+		if writes := e.fake.Snapshot().Writes[seeded:]; len(writes) != 0 {
 			t.Errorf("the check changed Cloudflare: %+v", writes)
 		}
 	})
