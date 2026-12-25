@@ -356,7 +356,7 @@ func TestLostResumeRestoresThePreviousRelease(t *testing.T) {
 
 func TestOnlyAPausingUpdateOfRunningTasksResumes(t *testing.T) {
 	spec := func(replicas int, generation, action string) json.RawMessage {
-		return json.RawMessage(strings.TrimSuffix(string(convergeReplicatedSpec("svc", replicas, generation)), "}") + `,"UpdateConfig":{"FailureAction":"` + action + `"}}`)
+		return json.RawMessage(strings.TrimSuffix(string(convergeReplicatedSpec("svc", replicas, generation)), "}") + `,"UpdateConfig":{"Parallelism":1,"FailureAction":"` + action + `"}}`)
 	}
 	for _, tc := range []struct {
 		name            string

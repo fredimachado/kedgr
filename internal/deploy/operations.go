@@ -80,7 +80,7 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 			// Of these updates, only the restart of a role with a Docker health check is resumed after a pause. The others must go
 			// on by themselves.
 			uc["FailureAction"] = "continue"
-			if kind == "restart" && uptime == 0 && pauseCanResume(uc) {
+			if kind == "restart" && uptime == 0 && hasDeployUpdateSettings(uc) {
 				uc["FailureAction"] = "pause"
 				// serviceSpec sends the same delay and says why. Without an order, Docker stops first.
 				if uc["Order"] != manifest.StartFirst && isZeroSpecValue(uc["Delay"]) {
@@ -139,14 +139,14 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 	return out, n, err
 }
 
-// pauseCanResume reports whether Swarm pauses an update with the update configuration uc at its first failure, and goes on
-// when the same spec is sent again. An adopted service can have other settings. With a failure ratio, Swarm does not pause
-// at the first failure. During a longer delay, the first updater still waits when the spec comes again: it ignores that
-// spec, then ends without the other slots.
-func pauseCanResume(uc map[string]any) bool {
+// hasDeployUpdateSettings reports whether the update configuration uc updates tasks as a Kedgr deploy does: one at a time,
+// without a failure ratio, and with no delay but Kedgr's own. Only with these settings is a pause known to come at the first
+// failure and to end when the same spec is sent again. With others, which an adopted service can have until its next deploy,
+// Swarm can ignore that spec and leave slots on their old tasks.
+func hasDeployUpdateSettings(uc map[string]any) bool {
 	delay := uc["Delay"]
 	own := json.Number(strconv.FormatInt(int64(stopFirstDelay), 10))
-	return isZeroSpecValue(uc["MaxFailureRatio"]) && (isZeroSpecValue(delay) || delay == own)
+	return uc["Parallelism"] == json.Number("1") && isZeroSpecValue(uc["MaxFailureRatio"]) && (isZeroSpecValue(delay) || delay == own)
 }
 
 // labelledBy reports whether holder's Labels hold every label of owner with that value and a non-empty string
