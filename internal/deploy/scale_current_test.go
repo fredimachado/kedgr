@@ -82,7 +82,7 @@ func TestScaleChecksTheConfiguredReplicas(t *testing.T) {
 					t.Fatalf("scale = %s: %s, spec %s", out.State, out.Public.Category().Text(), f.currentSpec())
 				}
 				// The expectation reaches neither the service nor the journal.
-				want, _, err := runtimeSpec(spec, state.Binding{App: "web", Role: "web", Name: "existing"}, "proj", "test", op.ID, "scale", &tc.replicas)
+				want, _, err := runtimeSpec(spec, state.Binding{App: "web", Role: "web", Name: "existing"}, "proj", "test", op.ID, "scale", &tc.replicas, 0)
 				if err != nil || !slices.Equal(f.currentSpec(), want) {
 					t.Fatalf("written spec %s, want %s (%v)", f.currentSpec(), want, err)
 				}

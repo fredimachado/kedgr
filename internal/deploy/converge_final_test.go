@@ -627,7 +627,7 @@ func TestOldReceiptRecoversThroughConverge(t *testing.T) {
 					}
 					beforeSpec := labelledReplicatedSpec("svc", prior.ID, 1)
 					two := 2
-					desired, _, err := runtimeSpec(beforeSpec, binding, "demo", "test", op.ID, "scale", &two)
+					desired, _, err := runtimeSpec(beforeSpec, binding, "demo", "test", op.ID, "scale", &two, 0)
 					if err != nil {
 						t.Fatal(err)
 					}

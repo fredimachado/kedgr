@@ -328,7 +328,7 @@ func writtenUpdateFixture(t *testing.T, countOnly bool) (*Controller, *runtimeCo
 	if countOnly {
 		var err error
 		two := 2
-		if desired, _, err = runtimeSpec(before, bindings[0], "demo", "test", op.ID, "scale", &two); err != nil {
+		if desired, _, err = runtimeSpec(before, bindings[0], "demo", "test", op.ID, "scale", &two, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
