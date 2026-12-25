@@ -279,12 +279,16 @@ func TestKeySaveNeverShowsAValueAttachedToAFlag(t *testing.T) {
 	absent := filepath.Join(t.TempDir(), "absent")
 	const usage = "\nusage: kedgr key save FILE [--json]\n"
 	for _, flag := range []string{"--session", "--session=" + canary, "--session " + canary, "--session\t" + canary} {
+		shown := "--session"
+		if strings.Contains(flag, "=") {
+			shown += "=..."
+		}
 		for _, tc := range []struct {
 			args    []string
 			refusal string
 		}{
-			{[]string{"key", "save", absent, flag}, "--session is not a flag of key save" + usage},
-			{[]string{"key", "save", absent, flag, "--help"}, "unknown flag --session" + usage},
+			{[]string{"key", "save", absent, flag}, shown + " is not a flag of key save" + usage},
+			{[]string{"key", "save", absent, flag, "--help"}, "unknown flag " + shown + usage},
 		} {
 			code, out, errs := runCLI(tc.args...)
 			if strings.Contains(out+errs, canary) {
