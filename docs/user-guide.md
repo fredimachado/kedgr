@@ -656,7 +656,7 @@ kedgr.todo.prod.3f2a9c01e4b7d210.key: saved
 kedgr.todo.prod.91c0aa11bb22cc33.key: saved
 ```
 
-It looks in each active personal Secure Note named `kedgr <project>/<env> key` and takes the attachments that are named like a key of that environment. It ignores items with other names and other attachments. A login or an organization's note with exactly that name is not ignored: each key attached to it gets a `not saved` line, and the exit code is `1`. The same happens when two items have that name. The script only reads the vault.
+It looks in each active personal Secure Note named `kedgr <project>/<env> key` and takes the attachments that are named like a key of that environment. It ignores items with other names and other attachments. A login or an organization's note with exactly that name is not ignored when it has a key of that environment attached: each such key gets a `not saved` line, and the exit code is `1`. The same happens when two items have that name and one of them has such a key. The script only reads the vault.
 
 The script hands each download to [`kedgr key save`](#rotate-the-encryption-key), which checks that the key is the one in the file name and never replaces a file. The lines and exit codes are those of `keys`; `already saved` means that this machine has the same private copy. These errors are added to the ones above.
 
