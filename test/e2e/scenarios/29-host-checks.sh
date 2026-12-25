@@ -3,8 +3,8 @@
 # every address, so public_ports warns and names that port, and the doctor still exits 0 with the check not critical. The
 # port leaves the detail once the container is gone. kedgr checks --cluster lists both host checks. reboot_required reports what the
 # host's own reboot-required file says, and is left out on a host without the update notifier. Nothing is written on the host.
-# oom_kills warns after a container is killed at its own memory limit. Its counter belongs to the whole host, which other runs
-# share, so the scenario never expects it to be ok or to count a certain number. undervoltage exists only on a Raspberry Pi.
+# oom_kills warns after a process is killed at its container's memory limit. Its counter belongs to the whole host, which other
+# runs share, so the scenario never expects it to be ok or to count a certain number. undervoltage exists only on a Raspberry Pi.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -125,8 +125,8 @@ else
   expect_not_contains "undervoltage is left out on a host without the sensor" "${json//[[:space:]]/}" '"name":"undervoltage"'
 fi
 
-# 7. A container that outgrows its own memory limit is killed. Many small processes reach the limit at once, where one large
-# allocation can swap for minutes. They end after 3 seconds if the daemon does not enforce the limit.
+# 7. The kernel kills a process when its container outgrows its memory limit. Many small processes reach the limit at once,
+# where one large allocation can swap for minutes. They end after 3 seconds if the daemon does not enforce the limit.
 oom_detail() { jq -er '[.checks[] | select(.name == "oom_kills")] | select(length == 1) | .[0].detail' <<< "$1"; }
 kill_count() { awk '$1 == "oom_kill" { print $2 }' /proc/vmstat; }
 kills=$(kill_count)
@@ -137,12 +137,15 @@ json=$(HOME="$RUN/doctor-no-copy" adm doctor --json 2>"$RUN/doctor-keycopy-stder
   { fail "read oom_kills before the kill" "$json"; finish; }
 out=$(D_TIMEOUT=60 d run --name "$oom_name" --label "kedgr.e2e.fixture=$owner" --memory 16m --memory-swap 16m --entrypoint sh \
   "$REG/e2e/web@$WEB_V1_DIGEST" -c 'i=0; while [ $i -lt 400 ]; do sleep 3 & i=$((i + 1)); done; wait' 2>&1); code=$?
-expect_code "the container is killed at its memory limit" 137 "$code" "$out"
-# timeout also exits 137 when it has to kill the docker command, so the container's own state decides.
-killed=$(d inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' "$oom_name" 2>&1)
-expect_eq "Docker reports the out-of-memory kill" "137 true" "$killed"
-[ "$killed" = "137 true" ] || finish
-[ "$(kill_count)" -gt "$kills" ] || { fail "the kernel counts the kill" "oom_kill stayed at $kills"; finish; }
+# The kernel's counter decides, because it is what the check reads. Docker can miss the flag, and the exit code is 0 when only
+# a child process was killed (#937).
+if [ "$(kill_count)" -gt "$kills" ]; then
+  pass "the kernel counts a memory kill"
+else
+  killed=$(d inspect --format '{{.State.ExitCode}} {{.State.OOMKilled}}' "$oom_name" 2>&1)
+  fail "the kernel counts a memory kill" "oom_kill stayed at $kills; docker run exited $code: $out; container state: $killed"
+  finish
+fi
 json=$(HOME="$RUN/doctor-no-copy" adm doctor --json 2>"$RUN/doctor-keycopy-stderr"); code=$?
 expect_code "doctor exits 0 with the oom_kills warning" 0 "$code" "$json"
 expect_contains "oom_kills is a warning, not critical" "${json//[[:space:]]/}" '"name":"oom_kills","ok":false,"critical":false'
