@@ -45,7 +45,7 @@ func hasHelpSubcommand(cmd, sub string) bool {
 			return true
 		}
 	case "key":
-		if sub == keyIDSubcommand {
+		if localKeyCommand(sub) != nil {
 			return true
 		}
 	}
@@ -405,7 +405,10 @@ func printChangeHelp(cmd string, f commandFlags, out, errout io.Writer) int {
 		return runConfigSchema([]string{"--help"}, out, errout)
 	}
 	if cmd == "key" && len(f.pos) == 0 {
-		return runKeyID([]string{"--help"}, out, errout)
+		if code := runKeyID([]string{"--help"}, out, errout); code != 0 {
+			return code
+		}
+		return runKeySave([]string{"--help"}, out, errout)
 	}
 	if cmd == "secret" && (len(f.pos) == 0 || f.pos[0] == "set") {
 		fmt.Fprintln(out, secretCloudflareHelp)

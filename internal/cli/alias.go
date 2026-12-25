@@ -78,7 +78,7 @@ var commandSummaries = map[string]string{
 	"backup":        "Run or list volume backups",
 	"restore":       "Restore a backup into a volume or a command",
 	"state-backup":  "Snapshot the agent's state",
-	"key":           "Rotate the state encryption key or print a key file's ID",
+	"key":           "Rotate the state encryption key, or check or save a copy of it",
 	"approvals":     "List held changes",
 	"approve":       "Approve a held change and follow it",
 	"reject":        "Refuse a held change",
@@ -115,8 +115,7 @@ func checkAliases(aliases map[string]string) error {
 		if _, another := aliases[words[0]]; another {
 			return fmt.Errorf("alias %s: its first word is another alias", name)
 		}
-		// `key id` reads a file on this machine, which a line from a manifest may not do.
-		if !slices.Contains(agentCommands, words[0]) || (words[0] == "key" && len(words) > 1 && words[1] == keyIDSubcommand) {
+		if !slices.Contains(agentCommands, words[0]) || (words[0] == "key" && len(words) > 1 && localKeyCommand(words[1]) != nil) {
 			return fmt.Errorf("alias %s: its first word must be a command that talks to an agent", name)
 		}
 		for i := 1; i < len(words); i++ {

@@ -5,6 +5,7 @@
 # token cannot rotate. The agent starts again with only the new key, and refuses the environment with only the old one. A
 # rotation whose key files cannot be renamed leaves key.next, and another rotation is refused until a restart settles it. A
 # key file replaced under the running agent is kept as key.displaced.<id>, and the rotation keeps the key in use as key.prev.
+# `key id` and `key save`, which need no agent, check the key file and keep a copy of it.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -85,6 +86,23 @@ doctor_key=$(jq -r '.key_id // empty' <<<"$report")
 out=$("$BIN" key id "$key" 2>&1); code=$?
 expect_code "key id reads the key file" 0 "$code" "$out"
 expect_eq "key id prints the key_id of the doctor" "${doctor_key:-the doctor gave no key_id}" "$out"
+
+# `key save` keeps a downloaded copy, open to others as a browser leaves it, in the key folder of a home of this run.
+key_home=$RUN/key-save-home
+download=$RUN/kedgr.$PROJECT.$ENVN.$doctor_key.key
+kept=$key_home/.kedgr/keys/${download##*/}
+mkdir "$key_home" && cp "$key" "$download" && chmod 644 "$download" || { fail "write the downloaded key copy" "mkdir, cp or chmod failed"; finish; }
+out=$(HOME=$key_home "$BIN" key save "$download" 2>&1); code=$?
+expect_code "key save keeps the downloaded copy" 0 "$code" "$out"
+expect_eq "key save prints the path and leaves the download" "$(printf 'saved %s\n%s is still there and can be deleted' "$kept" "$download")" "$out"
+if cmp -s "$key" "$kept"; then pass "the saved copy holds the key"; else fail "the saved copy holds the key" "it differs or is missing"; fi
+expect_eq "the saved copy is private" "600" "$(stat -c '%a' "$kept")"
+out=$(HOME=$key_home "$BIN" key save "$download" --json 2>/dev/null); code=$?
+expect_code "key save again" 0 "$code" "$out"
+expect_eq "it says the copy is already there" "already_saved $kept" "$(jq -r '"\(.status) \(.path)"' <<<"$out")"
+out=$(HOME=$key_home "$BIN" key id "$kept" 2>&1); code=$?
+expect_code "key id accepts the saved copy" 0 "$code" "$out"
+expect_eq "the saved copy has the key_id of the doctor" "$doctor_key" "$out"
 
 # 5. A deploy after the rotation still gives the container its secret.
 out=$(adm deploy web --version v2 --manifest-dir "$MAN" 2>&1); code=$?

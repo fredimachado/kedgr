@@ -72,6 +72,8 @@ func TestAgentJSONMemberOwnership(t *testing.T) {
 		"cli/deployall.go:deployAllEntry:tag:app":                  1,
 		"cli/deployall.go:deployAllEntry:tag:result":               1,
 		"cli/deployall.go:deployAllEntry:tag:state":                1,
+		"cli/keysave.go:runKeySave:tag:status":                     1,
+		"cli/keysave.go:runKeySave:tag:path":                       1,
 		"cli/update.go:updateReport:tag:ok":                        1,
 		"cli/update.go:updateReport:tag:status":                    1,
 		"cli/update.go:updateReport:tag:current":                   1,

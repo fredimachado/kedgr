@@ -123,10 +123,11 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		// Local too, and the same for every environment, so it takes no -e.
 		return runConfigSchema(args[1:], out, errout)
 	}
-	if cmd == "key" && intent == nil && len(args) > 0 && args[0] == keyIDSubcommand {
-		// Local too: it reads one file on this machine, so it takes no -e. An alias for `key` with `id` typed after it goes on
-		// to the agent commands, which refuse it.
-		return runKeyID(args[1:], out, errout)
+	if cmd == "key" && intent == nil && len(args) > 0 {
+		// Local too. An alias for `key` with `id` or `save` typed after it goes on to the agent commands, which refuse it.
+		if run := localKeyCommand(args[0]); run != nil {
+			return run(args[1:], out, errout)
+		}
 	}
 	if cmd == "probe-helper" {
 		// Not in the usage: only the overlay helper container runs it.

@@ -440,3 +440,24 @@ func TestSaveLeavesEarlierTemporaryFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestParseFileNameReadsOnlyWhatFileNameWrites(t *testing.T) {
+	const keyID = "91c0aa11bb22cc33"
+	want := scope.ID{Project: "my_shop-2", Environment: "prod-eu"}
+	if id, got, ok := ParseFileName(FileName(want, keyID)); !ok || id != want || got != keyID {
+		t.Errorf("parsed %v, %q, %v", id, got, ok)
+	}
+	long := strings.Repeat("a", 64)
+	for _, name := range []string{
+		"", "key", "kedgr.shop.prod.key", "kedgr.shop.prod." + keyID, "kedgr.shop.prod." + keyID + ".key.tmp",
+		"." + FileName(want, keyID), "berthy.shop.prod." + keyID + ".key", "kedgr.shop.prod." + keyID + ".KEY",
+		"kedgr.shop.prod." + keyID + ".key\n", "kedgr.shop.prod." + keyID[:15] + ".key", "kedgr.shop.prod." + keyID + "0.key",
+		"kedgr.shop.prod.91C0AA11BB22CC33.key", "kedgr.shop.prod.91c0aa11bb22cc3g.key",
+		"kedgr.Shop.prod." + keyID + ".key", "kedgr.shop.pr_od." + keyID + ".key", "kedgr..prod." + keyID + ".key",
+		"kedgr." + long + ".prod." + keyID + ".key", "kedgr.shop." + long + "." + keyID + ".key",
+	} {
+		if id, got, ok := ParseFileName(name); ok || id != (scope.ID{}) || got != "" {
+			t.Errorf("%q parsed as %v, %q, %v", name, id, got, ok)
+		}
+	}
+}
