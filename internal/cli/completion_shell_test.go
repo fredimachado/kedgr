@@ -118,14 +118,17 @@ _kedgr_complete() {
 	printf '%s\n' "${COMPREPLY[*]-}" >>replies
 }
 `})
-		lines := make([]string, 0, len(shellCompletions)+4)
+		lines := make([]string, 0, len(shellCompletions)+5)
 		for _, c := range shellCompletions {
 			lines = append(lines, c.line)
 		}
 		// Words that would run a command if the script evaluated them.
 		hostile := []string{
-			"kedgr deploy -e \"a $(>PWN1) `>PWN2`\" --dr",
-			"kedgr deploy $(>PWN3) --config `>PWN4` -e 'q' --js",
+			"kedgr deploy -e \"a $(>PWN1)\" --dr",
+			"kedgr deploy $(>PWN3) -e 'q' --js",
+			// bash 5.2 calls no program's completion on a line with a backtick, so these only must run nothing.
+			"kedgr deploy -e \"`>PWN2`\" --dr",
+			"kedgr deploy --config `>PWN4` --js",
 			"kedgr deploy \"$(>PWN5)",
 		}
 		lines = append(lines, hostile...)
