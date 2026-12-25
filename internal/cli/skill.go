@@ -79,7 +79,7 @@ func runSkillInstall(args []string, out, errout io.Writer) int {
 	helpArgs := flagSetHelpArgs(fs, args)
 	parse := parseFlagSet
 	if helpArgs != nil {
-		args, parse = helpArgs, (*flag.FlagSet).Parse // Help wins, as in flagSetHelp.
+		args, parse = helpArgs, parseHidingValues // Help wins, as in flagSetHelp.
 	}
 	if err := parse(fs, args); err != nil {
 		return 2

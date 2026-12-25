@@ -215,7 +215,7 @@ func runServerMutation(args []string, out, errout io.Writer, intent *aliasIntent
 		takesValue, known := serverMutationFlags[arg]
 		if !known {
 			if strings.HasPrefix(arg, "-") {
-				return refuseUsage(errout, fmt.Sprintf("unknown flag %s", arg), serverUsage, false)
+				return refuseUsage(errout, fmt.Sprintf("unknown flag %s", shownFlagName(arg)), serverUsage, false)
 			}
 			positional = append(positional, arg)
 			continue

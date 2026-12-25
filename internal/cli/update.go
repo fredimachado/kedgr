@@ -70,7 +70,7 @@ func runUpdate(args []string, out, errout io.Writer) (code int) {
 	}
 	if arg, refusal, ok := flags.parse(args); !ok {
 		if strings.HasPrefix(arg, "-") && flags.index(arg) == -1 {
-			refusal = fmt.Sprintf("unknown flag %s", arg)
+			refusal = fmt.Sprintf("unknown flag %s", shownFlagName(arg))
 		}
 		return refuseUsage(errout, refusal, updateUsage, false)
 	}

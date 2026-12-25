@@ -60,7 +60,7 @@ func runWithUI(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 				configGiven = true
 			}
 		} else {
-			return agentclient.RefuseUsage(stderr, fmt.Sprintf("unknown argument %s", args[i]), usage)
+			return agentclient.RefuseUsage(stderr, fmt.Sprintf("unknown argument %s", agentclient.ShownFlagName(args[i])), usage)
 		}
 	}
 	env, envFromVariable := agentclient.EnvironmentName(env, envGiven)

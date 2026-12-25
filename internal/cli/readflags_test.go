@@ -46,13 +46,25 @@ func TestReadCommandsRejectAnUnknownFlagBeforeCallingTheAgent(t *testing.T) {
 			var out, errout bytes.Buffer
 			code := Run(args, &out, &errout)
 			server.Close()
-			if want := "unknown flag " + flag[0]; code != 2 || !strings.Contains(errout.String(), want) {
+			name, _, attached := strings.Cut(flag[0], "=")
+			if attached {
+				name += "=..." // What is attached to the name is left out.
+			}
+			if want := "unknown flag " + name + "\n"; code != 2 || !strings.Contains(errout.String(), want) {
 				t.Errorf("%s %v: exit %d stderr %q, want exit 2 with %q", rc.name, flag, code, errout.String(), want)
 			}
 			if calls.Load() != 0 {
 				t.Errorf("%s %v: the agent was called %d times", rc.name, flag, calls.Load())
 			}
 		}
+	}
+}
+
+// --tail exists, so the refusal of --tail=5 has to show that the = is what is not read.
+func TestAnAttachedValueIsShownAsLeftOut(t *testing.T) {
+	code, out, errs := runCLI("logs", "api", "--tail=5")
+	if want := "unknown flag --tail=...\nusage: kedgr logs APP [flags]\n"; code != 2 || out != "" || errs != want {
+		t.Errorf("exit %d, stdout %q, stderr %q, want exit 2 and %q", code, out, errs, want)
 	}
 }
 

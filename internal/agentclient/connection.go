@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"syscall"
+	"unicode"
 )
 
 // ConnectionMessage describes a transport failure without exposing the request URL or credentials.
@@ -54,6 +55,22 @@ func mayHaveReached(err error) bool {
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.Errno(10053)) || errors.Is(err, syscall.Errno(10054)) || // WSAECONNABORTED, WSAECONNRESET
 		errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// ShownFlagName is the name of the flag arg, safe to print. What is attached to the name may be a secret and is left out;
+// after an = that is shown as ..., so the refusal of a flag that exists says what was not read. A word without a leading dash
+// is no flag and comes back as it is.
+func ShownFlagName(arg string) string {
+	if !strings.HasPrefix(arg, "-") {
+		return arg
+	}
+	if i := strings.IndexFunc(arg, func(r rune) bool { return r == '=' || unicode.IsSpace(r) }); i >= 0 {
+		if arg[i] == '=' {
+			return TerminalSafe(arg[:i]) + "=..."
+		}
+		arg = arg[:i]
+	}
+	return TerminalSafe(arg)
 }
 
 // TerminalSafe makes control characters visible without allowing terminal rewriting.

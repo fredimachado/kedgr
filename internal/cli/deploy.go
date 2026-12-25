@@ -251,7 +251,7 @@ func parseDeploymentArgs(cmd string, args []string) (commandFlags, error) {
 		default:
 			if !deploymentFlagTakesValue(cmd, a) {
 				if strings.HasPrefix(a, "-") {
-					return f, fmt.Errorf("unknown flag %s", a)
+					return f, fmt.Errorf("unknown flag %s", shownFlagName(a))
 				}
 				f.pos = append(f.pos, a)
 				continue

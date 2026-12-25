@@ -81,7 +81,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		return 0
 	}
 	if strings.HasPrefix(cmd, "-") {
-		name := shownFlagName(cmd)
+		name := strings.TrimSuffix(shownFlagName(cmd), "=...") // The example may not suggest the = form.
 		example := "kedgr COMMAND " + name
 		if name == "--context" {
 			example = "kedgr ps --context PROJECT/ENVIRONMENT"
@@ -258,7 +258,7 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		// Other read commands tolerate shared flags they ignore; server and checks accept only their own.
 		if !known || (!option.appliesTo(cmd) && (!option.shared || cmd == "server" || cmd == "checks")) {
 			if strings.HasPrefix(name, "-") {
-				return refuseUsage(errout, fmt.Sprintf("unknown flag %s", name), readUsage(cmd), false)
+				return refuseUsage(errout, fmt.Sprintf("unknown flag %s", shownFlagName(name)), readUsage(cmd), false)
 			}
 			positional = append(positional, name)
 			continue

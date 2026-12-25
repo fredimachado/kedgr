@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"kedgr/internal/agentclient"
 )
@@ -140,13 +143,7 @@ func printReadHelp(out io.Writer, cmd string) {
 	}
 }
 
-// shownFlagName is the name of the flag arg, safe to print. What is attached to the name may be a secret and is left out.
-func shownFlagName(arg string) string {
-	if i := strings.IndexAny(arg, "= \t\r\n"); i >= 0 {
-		arg = arg[:i]
-	}
-	return terminalSafe(arg)
-}
+func shownFlagName(arg string) string { return agentclient.ShownFlagName(arg) }
 
 // manualHelp uses the same value flags as the command's parser. It only interprets help in flag position.
 func manualHelp(args []string, out, errout io.Writer, command, arguments string, flags, values []string) (int, bool) {
@@ -241,14 +238,52 @@ func parseFlagSet(fs *flag.FlagSet, args []string) error {
 		}
 		i++
 		if refusal := agentclient.FlagValueRefusal(args[i-1], args[i]); refusal != "" {
-			fmt.Fprintln(fs.Output(), refusal)
-			if fs.Usage != nil {
-				fs.Usage()
-			}
+			printFlagSetRefusal(fs, refusal)
 			return agentclient.UsageError(refusal)
 		}
 	}
+	return parseHidingValues(fs, args)
+}
+
+// printFlagSetRefusal prints refusal as fs prints its own errors.
+func printFlagSetRefusal(fs *flag.FlagSet, refusal string) {
+	fmt.Fprintln(fs.Output(), refusal)
+	if fs.Usage != nil {
+		fs.Usage()
+	}
+}
+
+// parseHidingValues is fs.Parse, except where fs's error would quote what is attached to a flag, which may be a secret:
+// there it refuses in the same words without it.
+func parseHidingValues(fs *flag.FlagSet, args []string) error {
+	for i := 0; i < len(args) && args[i] != "--" && args[i] != "-" && strings.HasPrefix(args[i], "-"); i++ {
+		if refusal := quotingRefusal(fs, args[i]); refusal != "" {
+			// An earlier word that is wrong is still the one reported.
+			if err := fs.Parse(args[:i]); err != nil {
+				return err
+			}
+			printFlagSetRefusal(fs, refusal)
+			return errors.New(refusal)
+		}
+		if takesNextWord(fs, args[i]) {
+			i++
+		}
+	}
 	return fs.Parse(args)
+}
+
+// quotingRefusal is the refusal of arg in place of the one of fs that would quote what is attached to it, or "".
+func quotingRefusal(fs *flag.FlagSet, arg string) string {
+	name, value, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
+	switch f := fs.Lookup(name); {
+	case f == nil && strings.ContainsFunc(name, unicode.IsSpace):
+		return "flag provided but not defined: -" + strings.TrimLeft(shownFlagName(arg), "-")
+	case f != nil && inline && value != "" && !flagTakesValue(f):
+		if _, err := strconv.ParseBool(value); err != nil {
+			return "invalid boolean value for -" + name + ": parse error"
+		}
+	}
+	return ""
 }
 
 // takesNextWord reports whether arg is a flag of fs whose value is the next word.
@@ -265,7 +300,7 @@ func flagSetHelp(fs *flag.FlagSet, args []string, out io.Writer, usage string) (
 	if helpArgs == nil {
 		return 0, false
 	}
-	if fs.Parse(helpArgs) != nil {
+	if parseHidingValues(fs, helpArgs) != nil {
 		return 2, true
 	}
 	if fs.NArg() != 0 {

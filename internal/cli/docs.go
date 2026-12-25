@@ -20,7 +20,7 @@ func runDocs(args []string, out, errout io.Writer) int {
 	for _, a := range args {
 		switch {
 		case strings.HasPrefix(a, "-"):
-			return refuseUsage(errout, fmt.Sprintf("unknown flag %s", a), docsUsage, false)
+			return refuseUsage(errout, fmt.Sprintf("unknown flag %s", shownFlagName(a)), docsUsage, false)
 		case section != "":
 			return refuseUsage(errout, "docs takes at most one section or key", docsUsage, false)
 		default:
@@ -52,7 +52,7 @@ func runConfigSchema(args []string, out, errout io.Writer) int {
 	if arg, refusal, ok := flags.parse(args); !ok {
 		msg := cmp.Or(refusal, "config schema takes no argument")
 		if strings.HasPrefix(arg, "-") {
-			msg = fmt.Sprintf("%s is not a flag of config schema", arg)
+			msg = fmt.Sprintf("%s is not a flag of config schema", shownFlagName(arg))
 		}
 		return refuseUsage(errout, msg, "usage: kedgr config schema [flags]", false)
 	}

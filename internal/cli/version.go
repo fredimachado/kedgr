@@ -27,7 +27,7 @@ func runVersion(args []string, out, errout io.Writer) int {
 	if arg, refusal, ok := flags.parse(args); !ok {
 		msg := cmp.Or(refusal, "version takes no argument")
 		if strings.HasPrefix(arg, "-") {
-			msg = fmt.Sprintf("unknown flag %s", arg)
+			msg = fmt.Sprintf("unknown flag %s", shownFlagName(arg))
 		}
 		return refuseUsage(errout, msg, "usage: kedgr version [flags]", false)
 	}
