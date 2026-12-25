@@ -83,7 +83,7 @@ flowchart LR
 
 The agent is the only component clients talk to. It drives Docker and reaches the registry, object storage and Telegram itself; public traffic enters only through the ingress app.
 
-The exceptions are `kedgr setup`, which reaches a server over SSH to install the agent, because there is no agent to talk to yet, and `kedgr migrate`, which uses SSH to prepare the new server of a move and to clean up the old one. See Server setup.
+The exceptions are `kedgr setup`, which reaches a server over SSH to install the agent, because there is no agent to talk to yet, `kedgr migrate`, which uses SSH to prepare the new server of a move and to clean up the old one, and `kedgr server drain`, `activate` and `remove`, which use SSH to the agent's server. See Server setup.
 
 | Mode | Runs on | Job |
 | --- | --- | --- |
@@ -99,7 +99,7 @@ The exceptions are `kedgr setup`, which reaches a server over SSH to install the
 - **Private network only.** The agent listens on one configured address, which should belong to a private network such as a WireGuard-based VPN. It never listens on all interfaces.
 - **No bundled proxy.** Ingress is an app on the shared Docker network that routes to other apps by service name. With managed ingress, Kedgr runs a Cloudflare Tunnel connector as that app and configures its routes; see Managed ingress with Cloudflare Tunnel.
 - **A systemd service, not a container.** The agent keeps reporting when Docker itself is unhealthy. `kedgr setup` installs it.
-- **SSH for setup and migrate only.** Installing the agent (`kedgr setup`) and moving an environment to another server (`kedgr migrate`) are the only operations that use SSH, through the operator's own `ssh`. Every other command goes through the agent's API, so Kedgr stores no SSH credentials and day-to-day access needs no shell on the server.
+- **SSH for setup, migrate and server maintenance only.** Installing the agent (`kedgr setup`), moving an environment to another server (`kedgr migrate`) and `kedgr server drain`, `activate` and `remove` are the only operations that use SSH, through the operator's own `ssh`. Any other command that talks to an agent does so through the agent's API, so Kedgr stores no SSH credentials and day-to-day access needs no shell on the server.
 - **HTTP and JSON API.** Streams (logs, metrics, deploy progress) use server-sent events, so `curl` and AI agents can read them without a client library.
 - **Go.** Docker's client library, the Compose tooling and the strongest terminal UI libraries are all written in it.
 
@@ -1164,8 +1164,9 @@ A `deploy --dry-run --detailed-exitcode` requests field comparisons for one app 
 
 #### Explicit context selection and local links
 
-Exactly `context current`, `config validate`, `deploy`, `apply`, `ps`, `logs` and
-`server list` accept `--context PROJECT/ENV`. The pair must exist in the selected
+Exactly `context current`, `config validate`, `deploy`, `apply`, `ps`, `logs`,
+`server list` and `cloudflare connect`, `status`, `rotate`, `disconnect` and
+`use-manual` accept `--context PROJECT/ENV`. The pair must exist in the selected
 configuration. It supplies both names and wins over `KEDGR_ENV`, even an invalid
 value. Repeating it, mixing it with `-e` or `--project`, or giving an invalid pair
 exits 2 before configuration, credentials or agent access. Commands using the
@@ -1199,8 +1200,8 @@ formats are unchanged. `context unlink --project NAME` removes only that link;
 an absent link succeeds with an already-unlinked message. Contexts and tokens
 remain. Orphaned links can be removed with this command.
 
-`config validate`, `deploy` and `apply` with `--context` use the linked directory
-even inside another checkout. An explicit `--manifest-dir DIR` overrides it for
+`config validate`, `deploy`, `apply` and `cloudflare connect` (without `--resume`)
+with `--context` use the linked directory even inside another checkout. An explicit `--manifest-dir DIR` overrides it for
 that invocation only. Both sources require the selected manifest project.
 Missing, unreadable or mismatched inputs stop before the first agent request.
 There is no working-directory fallback. A stale link names the directory and
@@ -1244,7 +1245,7 @@ Flags are checked before anything is sent. A read command refuses an unknown fla
 
 **Versions.** A manifest's `min_version` is checked three times: by the CLI when it loads the manifest (`config validate` too, with no server), by the CLI against the agent's version before it sends a request that carries the manifest, and by the agent. Each refuses a manifest that needs a newer release than the one doing the check. A development build on either side skips the check. A deploy or an ingress apply that an older agent refuses as invalid gets one more line when that agent runs an older release than the CLI: `the agent runs an older release than this CLI; upgrade it with kedgr setup`.
 
-Every command goes through the agent's API except `setup`, which runs over SSH or on the server, `migrate`, which prepares and cleans up servers over SSH besides calling both agents' APIs, neither of which has an MCP tool, and local `context` commands. Only `context list --check` contacts agents.
+`setup` runs over SSH or on the server, `migrate` prepares and cleans up servers over SSH besides calling both agents' APIs, and `server drain`, `activate` and `remove` run over SSH; none of these has an MCP tool. Any other command that talks to an agent does so through the agent's API. Of the `context` commands, only `context list --check` contacts agents.
 
 The scoped doctor response has `checks` and, when a store is available, an additive `key_id` naming its active state key. An older agent may omit the ID. For a valid ID, the CLI checks the expected local key-copy filename and warns if it is absent; it does not read the file. In text mode the warning goes to stdout. With `--json`, stdout remains the agent's report and the warning goes to stderr. The warning does not change the exit code.
 
