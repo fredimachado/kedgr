@@ -220,39 +220,44 @@ func TestAccessInventoryReadsTheSubjectInFull(t *testing.T) {
 	}
 }
 
-// TestAccessInventoryDoubtsListItems lists one application and one policy in a shape that hides something, while a read
-// by ID shows an application that claims the subject's hostname and uses the policy.
+// listOf is a complete list answer with one item.
+func listOf(item string) cannedAnswer {
+	return cannedAnswer{http.StatusOK, `{"success":true,"result":[` + item + `],"result_info":{"page":1,"per_page":100,"count":1,"total_count":1}}`}
+}
+
+// TestAccessInventoryDoubtsListItems lists one application in a shape that may hide something, while a read by ID shows
+// that it claims the subject's hostname and uses the policy.
 func TestAccessInventoryDoubtsListItems(t *testing.T) {
 	const destinations, links = `"destinations":[{"type":"public","uri":"a.example.com"}]`, `"policies":[{"id":"` + accessID + `","precedence":1}]`
+	const private = `"destinations":[{"type":"private","cidr":"192.0.2.0/24"}]`
 	elsewhere := strings.Replace(appJSON, "a.example.com", "b.example.com", 1)
 	for _, tc := range []struct {
-		name, app, policy string
-		trusted           bool
+		name, app string
+		trusted   bool
 	}{
-		{"complete", elsewhere, policyJSON, true},
-		{"private destination", strings.Replace(appJSON, destinations, `"destinations":[{"type":"private","cidr":"192.0.2.0/24"}]`, 1), policyJSON, true},
-		{"destinations null", strings.Replace(appJSON, destinations, `"destinations":null`, 1), policyJSON, false},
-		{"destinations an object", strings.Replace(appJSON, destinations, `"destinations":{}`, 1), policyJSON, false},
-		{"destination without a URI", strings.Replace(appJSON, destinations, `"destinations":[{"type":"public"}]`, 1), policyJSON, false},
-		{"destination null", strings.Replace(appJSON, destinations, `"destinations":[null]`, 1), policyJSON, false},
-		{"policies absent", strings.Replace(elsewhere, ","+links, "", 1), policyJSON, false},
-		{"policies null", strings.Replace(elsewhere, links, `"policies":null`, 1), policyJSON, false},
-		{"policies as plain IDs", strings.Replace(elsewhere, links, `"policies":["`+accessID+`"]`, 1), policyJSON, false},
-		{"policy link without an ID", strings.Replace(elsewhere, links, `"policies":[{"precedence":1}]`, 1), policyJSON, false},
-		{"policy link with an invalid ID", strings.Replace(elsewhere, links, `"policies":[{"id":"bad/id"}]`, 1), policyJSON, false},
-		{"application name null", strings.Replace(elsewhere, `"name":"web"`, `"name":null`, 1), policyJSON, false},
-		{"domain a number", strings.Replace(elsewhere, `"name":"web"`, `"name":"web","domain":7`, 1), policyJSON, false},
-		{"policy name a number", appJSON, strings.Replace(policyJSON, `"family"`, `7`, 1), false},
+		{"complete", elsewhere, true},
+		{"private destination with a domain", strings.Replace(appJSON, destinations, `"domain":"b.example.com",`+private, 1), true},
+		{"private destination without a domain", strings.Replace(appJSON, destinations, private, 1), false},
+		{"private destination with an empty domain", strings.Replace(appJSON, destinations, `"domain":"",`+private, 1), false},
+		{"no destination and no domain", strings.Replace(appJSON, destinations, `"destinations":[]`, 1), false},
+		{"destinations null", strings.Replace(appJSON, destinations, `"destinations":null`, 1), false},
+		{"destinations an object", strings.Replace(appJSON, destinations, `"destinations":{}`, 1), false},
+		{"destination without a URI", strings.Replace(appJSON, destinations, `"destinations":[{"type":"public"}]`, 1), false},
+		{"destination null", strings.Replace(appJSON, destinations, `"destinations":[null]`, 1), false},
+		{"policies absent", strings.Replace(elsewhere, ","+links, "", 1), false},
+		{"policies null", strings.Replace(elsewhere, links, `"policies":null`, 1), false},
+		{"policies as plain IDs", strings.Replace(elsewhere, links, `"policies":["`+accessID+`"]`, 1), false},
+		{"policy link without an ID", strings.Replace(elsewhere, links, `"policies":[{"precedence":1}]`, 1), false},
+		{"policy link with an invalid ID", strings.Replace(elsewhere, links, `"policies":[{"id":"bad/id"}]`, 1), false},
+		{"application name null", strings.Replace(elsewhere, `"name":"web"`, `"name":null`, 1), false},
+		{"domain a number", strings.Replace(elsewhere, `"name":"web"`, `"name":"web","domain":7`, 1), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.app == appJSON && tc.policy == policyJSON {
+			if tc.app == appJSON {
 				t.Fatal("the case changes nothing")
 			}
 			e := newManualEnv(t)
-			list := func(item string) cannedAnswer {
-				return cannedAnswer{http.StatusOK, `{"success":true,"result":[` + item + `],"result_info":{"page":1,"per_page":100,"count":1,"total_count":1}}`}
-			}
-			e.canned[accessBase+"apps"], e.canned[accessBase+"policies"] = list(tc.app), list(tc.policy)
+			e.canned[accessBase+"apps"], e.canned[accessBase+"policies"] = listOf(tc.app), listOf(policyJSON)
 			e.canned[accessBase+"apps/"+accessID], e.canned[accessBase+"policies/"+accessID] = verified(appJSON), verified(policyJSON)
 			inv, err := e.client.AccessInventory(t.Context(), "acct", cloudflare.AccessSubject{Hostnames: []string{"a.example.com"}})
 			if err != nil {
@@ -267,6 +272,30 @@ func TestAccessInventoryDoubtsListItems(t *testing.T) {
 			}
 			if len(inv.Apps) != want || len(inv.Policies) != want || inv.Users[0].Claims("a.example.com") == tc.trusted {
 				t.Errorf("applications %+v, policies %+v, users %+v; list item trusted: want %v", inv.Apps, inv.Policies, inv.Users, tc.trusted)
+			}
+		})
+	}
+}
+
+// TestAccessInventoryDoubtsPolicyNames lists a policy without a usable name that no application uses and no record names,
+// while a read by ID shows a Kedgr mark.
+func TestAccessInventoryDoubtsPolicyNames(t *testing.T) {
+	id := scope.ID{Project: "demo", Environment: "dev"}
+	marked := strings.Replace(policyJSON, `"family"`, `"`+cloudflare.AccessName(id, "policy", "family")+`"`, 1)
+	for name, item := range map[string]string{
+		"a number": strings.Replace(policyJSON, `"family"`, `7`, 1),
+		"null":     strings.Replace(policyJSON, `"family"`, `null`, 1),
+		"absent":   strings.Replace(policyJSON, `"name":"family",`, "", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newManualEnv(t)
+			e.canned[accessBase+"policies"], e.canned[accessBase+"policies/"+accessID] = listOf(item), verified(marked)
+			inv, err := e.client.AccessInventory(t.Context(), "acct", cloudflare.AccessSubject{Owner: id})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(inv.Policies) != 1 || inv.Policies[0].ID != accessID {
+				t.Errorf("policies %+v, want the marked one", inv.Policies)
 			}
 		})
 	}

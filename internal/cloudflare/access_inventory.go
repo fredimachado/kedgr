@@ -80,8 +80,11 @@ func listedAppUse(raw json.RawMessage) (AccessAppUse, bool) {
 	}
 	// Only a public destination has a URI. Other types name a network, a Worker or an MCP server instead.
 	hidden := slices.ContainsFunc(use.Destinations, func(d AccessDestination) bool { return d.URI == "" && (d.Type == "" || d.Type == "public") })
+	// Without a domain or a URI the item leaves out the primary hostname. Missing self_hosted_domains hide nothing:
+	// Cloudflare documents them as a copy of the public destinations' URIs.
+	named := use.Domain != "" || slices.ContainsFunc(use.Destinations, func(d AccessDestination) bool { return d.URI != "" })
 	invalid := slices.ContainsFunc(use.Policies, func(l AccessPolicyLink) bool { return !validAccessID(l.ID) })
-	return use, !hidden && !invalid
+	return use, named && !hidden && !invalid
 }
 
 // listedID is the ID of a list item, which accessInventory has checked.
