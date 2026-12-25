@@ -24,7 +24,7 @@ func runKeyID(args []string, out, errout io.Writer) int {
 	}
 	for _, arg := range args {
 		if strings.HasPrefix(arg, "-") {
-			return refuseUsage(errout, fmt.Sprintf("%s is not a flag of key id", arg), keyIDUsage, false)
+			return refuseUsage(errout, fmt.Sprintf("%s is not a flag of key id", shownFlagName(arg)), keyIDUsage, false)
 		}
 	}
 	if len(args) != 1 {

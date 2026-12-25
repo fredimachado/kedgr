@@ -88,7 +88,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 				dir = args[i]
 			}
 		} else {
-			return agentclient.RefuseUsage(stderr, fmt.Sprintf("unknown argument %s", args[i]), mcpUsage)
+			return agentclient.RefuseUsage(stderr, fmt.Sprintf("unknown argument %s", agentclient.ShownFlagName(args[i])), mcpUsage)
 		}
 	}
 	if !scope.ValidEnvironment(env) {

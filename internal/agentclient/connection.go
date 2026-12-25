@@ -56,6 +56,18 @@ func mayHaveReached(err error) bool {
 		errors.As(err, &netErr) && netErr.Timeout()
 }
 
+// ShownFlagName is the name of the flag arg, safe to print. What is attached to the name may be a secret and is left out.
+// A word without a leading dash is no flag and comes back as it is.
+func ShownFlagName(arg string) string {
+	if !strings.HasPrefix(arg, "-") {
+		return arg
+	}
+	if i := strings.IndexAny(arg, "= \t\r\n"); i >= 0 {
+		arg = arg[:i]
+	}
+	return TerminalSafe(arg)
+}
+
 // TerminalSafe makes control characters visible without allowing terminal rewriting.
 func TerminalSafe(s string) string {
 	var b strings.Builder
