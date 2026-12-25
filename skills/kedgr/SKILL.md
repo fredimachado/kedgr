@@ -235,11 +235,13 @@ The selected configuration owns the links file beside it. `config.json` uses
 `kedgr context unlink --project shop` removes only that association. Contexts
 and tokens remain. A link can exist before a context does.
 
-Only `context current`, `config validate`, `deploy`, `apply`, `ps`, `logs` and `server list`
-accept `--context PROJECT/ENV`. It requires a configured pair and overrides
-`KEDGR_ENV`. Do not combine it with `-e` or `--project`, or repeat it.
-`config validate`, `deploy` and `apply` use the linked manifest directory even
-inside another checkout. `--manifest-dir DIR` overrides it for that invocation.
+Only `context current`, `config validate`, `deploy`, `apply`, `ps`, `logs` and `server list`,
+plus the `cloudflare` commands `connect`, `status`, `rotate`, `disconnect` and
+`use-manual`, accept `--context PROJECT/ENV`. It requires a configured pair and
+overrides `KEDGR_ENV`. Do not combine it with `-e` or `--project`, or repeat it.
+`config validate`, `deploy`, `apply` and `cloudflare connect` (without
+`--resume`) use the linked manifest directory even inside another checkout.
+`--manifest-dir DIR` overrides it for that invocation.
 The manifest must name the selected project. A stale link stops the command;
 relink from the right checkout with `--replace`. There is no local fallback.
 `config validate --config FILE` is allowed only with `--context`.
