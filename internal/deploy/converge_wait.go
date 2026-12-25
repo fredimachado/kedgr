@@ -273,10 +273,15 @@ func (w *rolloutWatch) observePause(p paused, snap rolloutSnapshot, now time.Tim
 	}
 	w.lastMissing = missingHealth
 	w.renewWindow(snap.facts.ready, now)
-	// One ready task for each active one also rules out a rejected task whose container may still run.
-	resumable := snap.facts.active-snap.facts.older == snap.facts.ready
+	// Every active new task must be ready, which also rules out a rejected task whose container may still run. A slot can
+	// have two: Swarm replaces an old task that dies during the pause from the new spec, beside its retry.
+	unready := snap.facts.active - snap.facts.older
+	for _, ready := range snap.facts.slots {
+		unready -= ready
+	}
+	resumable := unready == 0
 	for slot := range w.failedSlots {
-		resumable = resumable && snap.facts.slots[slot]
+		resumable = resumable && snap.facts.slots[slot] > 0
 	}
 	if !resumable {
 		return progressing{missing: missingHealth}

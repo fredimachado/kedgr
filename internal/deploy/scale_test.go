@@ -963,7 +963,7 @@ func specReplicaCount(t *testing.T, raw json.RawMessage) int {
 
 func makeCountOnlyIntent(t *testing.T, before json.RawMessage, opID string, replicas int) (state.Intent, json.RawMessage) {
 	t.Helper()
-	desired, _, err := runtimeSpec(before, state.Binding{App: "web", Role: "web", Name: "existing", ServiceID: "id"}, "proj", "test", opID, "scale", &replicas)
+	desired, _, err := runtimeSpec(before, state.Binding{App: "web", Role: "web", Name: "existing", ServiceID: "id"}, "proj", "test", opID, "scale", &replicas, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

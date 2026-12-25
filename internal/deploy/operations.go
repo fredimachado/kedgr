@@ -30,7 +30,9 @@ var (
 	errScaleRollbackPaused            = reason.Fixed(reason.ScaleRollbackPaused)
 )
 
-func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, operation, kind string, count *int) (json.RawMessage, int, error) {
+// runtimeSpec is the spec that a restart or a scale sends for the live spec raw, and its replica count. uptime is the role's
+// uptime threshold, or 0 when Docker's health check judges it.
+func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, operation, kind string, count *int, uptime time.Duration) (json.RawMessage, int, error) {
 	var spec map[string]any
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
@@ -74,9 +76,17 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 	// A scale leaves a labelled task template as it is: Swarm replaces every task of a service whose template changes.
 	if kind != "scale" || !labelledBy(container, owner) {
 		stamped = append(stamped, container)
-		// Replacing the tasks has no failed-start limit; "pause" would stall waiting for a drain a paused update never does.
 		if uc, ok := spec["UpdateConfig"].(map[string]any); ok {
+			// Of these updates, only the restart of a role with a Docker health check is resumed after a pause. The others must go
+			// on by themselves.
 			uc["FailureAction"] = "continue"
+			if kind == "restart" && uptime == 0 && hasDeployUpdateSettings(uc) {
+				uc["FailureAction"] = "pause"
+				// serviceSpec sends the same delay and says why. Without an order, Docker stops first.
+				if uc["Order"] != manifest.StartFirst && isZeroSpecValue(uc["Delay"]) {
+					uc["Delay"] = int64(stopFirstDelay)
+				}
+			}
 		}
 	}
 	for _, target := range stamped {
@@ -127,6 +137,16 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 	}
 	out, err := json.Marshal(spec)
 	return out, n, err
+}
+
+// hasDeployUpdateSettings reports whether the update configuration uc updates tasks as a Kedgr deploy does: one at a time,
+// without a failure ratio, and with no delay but Kedgr's own. Only with these settings is a pause known to come at the first
+// failure and to end when the same spec is sent again. With others, which an adopted service can have until its next deploy,
+// Swarm can ignore that spec and leave slots on their old tasks.
+func hasDeployUpdateSettings(uc map[string]any) bool {
+	delay := uc["Delay"]
+	own := json.Number(strconv.FormatInt(int64(stopFirstDelay), 10))
+	return uc["Parallelism"] == json.Number("1") && isZeroSpecValue(uc["MaxFailureRatio"]) && (isZeroSpecValue(delay) || delay == own)
 }
 
 // labelledBy reports whether holder's Labels hold every label of owner with that value and a non-empty string
@@ -223,7 +243,11 @@ func (c *Controller) inspectOperation(ctx context.Context, req Request, operatio
 	if err = validateInheritedRuntime(live.Spec); err != nil {
 		return b, live, nil, 0, err
 	}
-	desired, n, err := runtimeSpec(live.Spec, b, m.Project, c.Environment, operation, req.Kind, req.Replicas)
+	uptime, err := appliedRoleUptime(m.Apps[req.App], b.Role, live.Spec)
+	if err != nil {
+		return b, live, nil, 0, err
+	}
+	desired, n, err := runtimeSpec(live.Spec, b, m.Project, c.Environment, operation, req.Kind, req.Replicas, uptime)
 	if err != nil {
 		return b, live, nil, 0, err
 	}
@@ -490,7 +514,11 @@ func (c *Controller) prepareRestartUnit(ctx context.Context, m manifest.Manifest
 	if err = validateInheritedRuntime(live.Spec); err != nil {
 		return restartStep{}, err
 	}
-	desired, n, err := runtimeSpec(live.Spec, b, m.Project, c.Environment, opID, req.Kind, req.Replicas)
+	uptime, err := appliedRoleUptime(m.Apps[req.App], b.Role, live.Spec)
+	if err != nil {
+		return restartStep{}, err
+	}
+	desired, n, err := runtimeSpec(live.Spec, b, m.Project, c.Environment, opID, req.Kind, req.Replicas, uptime)
 	if err != nil {
 		return restartStep{}, err
 	}
@@ -502,10 +530,6 @@ func (c *Controller) prepareRestartUnit(ctx context.Context, m manifest.Manifest
 		if err != nil {
 			return restartStep{}, err
 		}
-	}
-	uptime, err := appliedRoleUptime(m.Apps[req.App], b.Role, live.Spec)
-	if err != nil {
-		return restartStep{}, err
 	}
 	auth, err := c.operationAuth(ctx, req.App, live.Spec)
 	if err != nil {
@@ -591,6 +615,7 @@ func (c *Controller) rollRestartUnit(ctx context.Context, op state.Operation, ki
 	if err == nil {
 		// The watch's drain cutoff must not shorten the runtime operation's single parent allowance.
 		watch := newRolloutWatch(goal, startBudget{uptime: i.Uptime}, rolloutTiming{drain: step.allowance})
+		watch.resume = pausedUpdateResume(c.engine(), i, step.auth)
 		_, err = watch.wait(unitCtx, c.rollout())
 	}
 	if err != nil {

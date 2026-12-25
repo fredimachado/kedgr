@@ -36,7 +36,7 @@ func restoreConvergeFixture(t *testing.T, selector string) (*Controller, *runtim
 		before = unlabelledReplicatedSpec(b.Name, 1)
 	case "count-only":
 		two := 2
-		desired, _, err = runtimeSpec(before, b, "demo", "test", op.ID, "scale", &two)
+		desired, _, err = runtimeSpec(before, b, "demo", "test", op.ID, "scale", &two, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

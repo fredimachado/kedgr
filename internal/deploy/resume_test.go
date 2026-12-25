@@ -169,6 +169,120 @@ func TestReleaseGivesUpWhilePaused(t *testing.T) {
 	}
 }
 
+// restartWeb restarts the web app and waits for the end of the operation.
+func restartWeb(t *testing.T, c *Controller) state.Operation {
+	t.Helper()
+	op, _, err := admit(t, c, t.Context(), Actor{ID: "admin"}, Request{DeployRequest: api.DeployRequest{RequestID: "restart", Kind: "restart", App: "web"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Drain(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if op, err = c.Store.Operation(t.Context(), op.ID); err != nil {
+		t.Fatal(err)
+	}
+	return op
+}
+
+func TestRestartSucceedsAfterPausedRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		order   string
+		noDelay bool // the release is from before Kedgr sent a delay
+	}{
+		{name: "start-first"},
+		{name: "stop-first", order: manifest.StopFirst},
+		{name: "stop-first without a delay", order: manifest.StopFirst, noDelay: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openDurableStore(t)
+			synctest.Test(t, func(t *testing.T) {
+				c, f, _ := pausedReleaseFixture(t, s, tc.order, 3)
+				if tc.noDelay {
+					f.spec = edited(t, f.spec, func(spec, _ map[string]any) { delete(spec["UpdateConfig"].(map[string]any), "Delay") })
+				}
+				f.fail = []uint64{1}
+				op := restartWeb(t, c)
+				if op.State != "succeeded" {
+					t.Fatalf("restart = %s %q %q", op.State, op.Err, op.Reason)
+				}
+				if got := f.running(); !maps.Equal(got, everySlot(op.ID)) {
+					t.Errorf("generation of each slot = %v, want the restart", got)
+				}
+				if f.stoppedTooSoon {
+					t.Error("an old container was stopped before its replacement was healthy")
+				}
+				if got := f.started - 3; got != 4 {
+					t.Errorf("Swarm started %d new tasks, want one failed and three healthy", got)
+				}
+				if len(f.sent) != 2 || string(f.sent[0]) != string(f.sent[1]) || specFailureAction(f.sent[0]) != "pause" {
+					t.Errorf("updates sent = %s, want a pausing restart and the same spec again", f.sent)
+				}
+				if live, err := f.InspectService(t.Context(), "id"); err != nil || live.UpdateStatus.State != "completed" {
+					t.Errorf("update after the restart = %q, %v, want completed", live.UpdateStatus.State, err)
+				}
+				if drift, err := c.Drift(t.Context(), "web"); err != nil || len(drift.Lines) != 0 {
+					t.Errorf("drift after the restart = %q, %v, want none", drift.Lines, err)
+				}
+			})
+		})
+	}
+}
+
+func TestFailedRestartKeepsTheOldTasks(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		order string
+		kept  []string
+	}{
+		{"start-first", "", []string{"task-1", "task-2", "task-3"}},
+		{"stop-first", manifest.StopFirst, []string{"task-2", "task-3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openDurableStore(t)
+			synctest.Test(t, func(t *testing.T) {
+				c, f, first := pausedReleaseFixture(t, s, tc.order, 3)
+				before, err := f.InspectService(t.Context(), "id")
+				if err != nil {
+					t.Fatal(err)
+				}
+				requireKept := func(when string) {
+					t.Helper()
+					for _, id := range tc.kept {
+						if !slices.ContainsFunc(f.tasks, func(task engine.ServiceTask) bool { return task.ID == id && task.State == "running" }) {
+							t.Errorf("%s stopped %s, want %v kept", id, when, tc.kept)
+						}
+					}
+				}
+				f.fail, f.failRetries = []uint64{1}, -1
+				start := time.Now()
+				op := restartWeb(t, c)
+				if op.State != "recovery_required" {
+					t.Fatalf("restart = %s %q %q, want recovery_required", op.State, op.Err, op.Reason)
+				}
+				if got, want := time.Since(start), serviceCleanupAllowance+3*time.Minute; got != want {
+					t.Errorf("the restart ended after %v, want its allowance %v", got, want)
+				}
+				if len(f.sent) != 1 {
+					t.Errorf("updates sent = %d, want the restart alone", len(f.sent))
+				}
+				requireKept("during the restart")
+
+				recoverWithin(t, c)
+				assertRecovered(t, c, op, "interrupted")
+				if len(f.sent) != 2 || !sameSpec(f.spec, continuing(before.Spec)) {
+					t.Errorf("live = %s after %d updates, want the previous spec with continue after 2", f.spec, len(f.sent))
+				}
+				if got := f.running(); !maps.Equal(got, everySlot(first.ID)) {
+					t.Errorf("generation of each slot = %v, want the first release", got)
+				}
+				requireKept("by the recovery")
+			})
+		})
+	}
+}
+
 func TestOneStopFirstReplicaNeverRunsTwice(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -242,21 +356,23 @@ func TestLostResumeRestoresThePreviousRelease(t *testing.T) {
 
 func TestOnlyAPausingUpdateOfRunningTasksResumes(t *testing.T) {
 	spec := func(replicas int, generation, action string) json.RawMessage {
-		return json.RawMessage(strings.TrimSuffix(string(convergeReplicatedSpec("svc", replicas, generation)), "}") + `,"UpdateConfig":{"FailureAction":"` + action + `"}}`)
+		return json.RawMessage(strings.TrimSuffix(string(convergeReplicatedSpec("svc", replicas, generation)), "}") + `,"UpdateConfig":{"Parallelism":1,"FailureAction":"` + action + `"}}`)
 	}
 	for _, tc := range []struct {
 		name            string
 		before, desired json.RawMessage
+		fails           uint64 // the slot whose first start fails
 		want            error
 		sent            int
 	}{
-		{"pausing update", spec(1, "op-old", "pause"), spec(1, "op-new", "pause"), nil, 2},
-		{"predecessor without tasks", spec(0, "op-old", "pause"), spec(1, "op-new", "pause"), errNativeUpdateIncomplete, 1},
-		{"update that continues", spec(1, "op-old", "pause"), spec(1, "op-new", "continue"), errNativeUpdateIncomplete, 1},
+		{"pausing update", spec(1, "op-old", "pause"), spec(1, "op-new", "pause"), 1, nil, 2},
+		{"predecessor without tasks", spec(0, "op-old", "pause"), spec(1, "op-new", "pause"), 1, errNativeUpdateIncomplete, 1},
+		{"update that continues", spec(1, "op-old", "pause"), spec(1, "op-new", "continue"), 1, errNativeUpdateIncomplete, 1},
+		{"update of the replica count alone", spec(1, "op-new", "pause"), spec(2, "op-new", "pause"), 2, errNativeUpdateIncomplete, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				f := &rollingSwarm{diagFake: newDiagFake(), fail: []uint64{1}, alwaysPause: true}
+				f := &rollingSwarm{diagFake: newDiagFake(), fail: []uint64{tc.fails}, alwaysPause: true}
 				if _, err := f.CreateService(t.Context(), tc.before, nil); err != nil {
 					t.Fatal(err)
 				}
@@ -415,6 +531,34 @@ func TestPausedReleaseResumesEachUnitInOrder(t *testing.T) {
 		}
 		if want := []string{string(rolloutMilestone("web", "started").Data), string(rolloutMilestone("web", "ready").Data)}; !slices.Equal(milestones, want) {
 			t.Errorf("rollout milestones = %v, want %v", milestones, want)
+		}
+	})
+}
+
+func TestPausedRestartResumesEachUnitInOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, e := newEveryServerFixture(t, twoTierAPINodes())
+		units := &pausingUnits{everyServerRoleEngine: e, versions: map[string]uint64{}, pauses: map[string]unitPause{}}
+		f.ctrl.Engine, f.ctrl.Hosts = units, everyServerHosts{host: units, nodes: e.nodes}
+		m := everyServerManifest(t, "", `,"placement":{"every_server":true,"per_server":2,"labels":{"tier":"api"}},"health":{"test":["CMD","true"]}`)
+		if op := f.deploy("first", "api", "ghcr.io/acme/api@"+digestOfLetter("a"), m); op.State != "succeeded" {
+			t.Fatalf("deploy = %s %q %q", op.State, op.Err, op.Reason)
+		}
+
+		const unit1, unit2 = "demo-test-api-web", "demo-test-api-web-2"
+		e.calls.reset()
+		op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "restart", Kind: "restart", App: "api"}})
+		if op.State != "succeeded" {
+			t.Errorf("restart = %s %q %q", op.State, op.Err, op.Reason)
+		}
+		want := []string{"service update " + unit1, "service update " + unit1, "service update " + unit2, "service update " + unit2}
+		if got := e.calls.all(); !slices.Equal(got, want) {
+			t.Fatalf("calls = %v, want one update and one resume of each unit in order", got)
+		}
+		for n := 0; n < len(units.sent); n += 2 {
+			if string(units.sent[n]) != string(units.sent[n+1]) {
+				t.Errorf("resume sent another spec: %s, want %s", units.sent[n+1], units.sent[n])
+			}
 		}
 	})
 }

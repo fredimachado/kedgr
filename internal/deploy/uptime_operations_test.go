@@ -128,6 +128,9 @@ func TestUptimeRestartAllowsAllReplacementBatches(t *testing.T) {
 				if err := json.Unmarshal(f.spec, &spec); err != nil || spec.Mode.Replicated == nil || spec.Mode.Replicated.Replicas != target || time.Since(start) != slices.Max(tc.ready) {
 					t.Fatalf("replica mode %+v after %s, want %d at %s: %v", spec.Mode.Replicated, time.Since(start), target, slices.Max(tc.ready), err)
 				}
+				if got := specFailureAction(f.spec); got != "continue" {
+					t.Errorf("failure action = %q, want continue: nothing resumes a paused uptime role", got)
+				}
 				intents, err := s.Intents(ctx, op.ID)
 				if err != nil || len(intents) != 1 || !intents[0].Deadline.Equal(f.deadline) {
 					t.Fatalf("journal deadline does not match operation deadline: %v", err)

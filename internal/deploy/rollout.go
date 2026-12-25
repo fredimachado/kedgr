@@ -267,6 +267,15 @@ func resumeUpdate(ctx context.Context, e serviceMutator, i state.Intent, auth *e
 	return uncertainUpdate(ctx, i.Role, err, version, after.Version)
 }
 
+// pausedUpdateResume is the rolloutWatch.resume of the update i: nil unless i replaces running tasks and tells Swarm to pause
+// at a failure.
+func pausedUpdateResume(e serviceMutator, i state.Intent, auth *engine.RegistryAuth) func(context.Context, uint64) error {
+	if !updateHasTasks(i.Before) || restoresCount(i) || !pausesOnFailure(i.Desired) {
+		return nil
+	}
+	return func(ctx context.Context, version uint64) error { return resumeUpdate(ctx, e, i, auth, version) }
+}
+
 // Swarm writes the service version when a native update settles. Use the version from the settled inspection.
 func inspectSettledUpdateTarget(ctx context.Context, e serviceMutator, i state.Intent, current *int) (engine.ServiceSnapshot, error) {
 	pace := newPacer(e, serviceEvents(i.ServiceID))
@@ -610,9 +619,7 @@ func updateRole(ctx context.Context, j journal, e rolloutEngine, op string, i st
 		return withRole(err, i.Role)
 	}
 	watch := newRolloutWatch(goal, budget, timing)
-	if updateHasTasks(i.Before) && pausesOnFailure(i.Desired) {
-		watch.resume = func(ctx context.Context, version uint64) error { return resumeUpdate(ctx, e, i, auth, version) }
-	}
+	watch.resume = pausedUpdateResume(e, i, auth)
 	deadline, err := watch.wait(ctx, e)
 	if err != nil {
 		return withRole(err, i.Role)

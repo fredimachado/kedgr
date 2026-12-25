@@ -2,8 +2,8 @@
 # 114-start-first-keeps-old proves on a real Swarm that, with start_attempts: 1, a failing start-first release of an image
 # role with a Docker health check pauses Swarm so the old containers keep running (part A, non-zero exit), counts clean
 # exits (part B, exit 0) as failed starts at once, restores the previous version cleanly, and raises no drift after a
-# restart (part C). A restore and a restart leave the failure action on continue, and the next deploy sets it back to
-# pause (parts A and C).
+# restart (part C). A restore leaves the failure action on continue, and the next deploy sets it back to pause, which a
+# restart keeps (parts A and C).
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 . "$RUN/digests.env"
@@ -220,7 +220,7 @@ else
   fi
 fi
 
-# Part C: restart switches FailureAction to continue and raises no drift. The deploy first sets it back to pause, because
+# Part C: restart keeps FailureAction on pause and raises no drift. The deploy first sets it back to pause, because
 # the restore in part A left continue.
 manifest true true | write_manifest
 out=$(adm deploy web --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
@@ -236,7 +236,7 @@ printf '%s\n' "$out" > "$LOG/114-partC-restart.out"
 expect_code "part C: restart web exits 0" 0 "$code" "$out"
 
 action_after=$(d service inspect --format '{{.Spec.UpdateConfig.FailureAction}}' "$web_svc") || die "part C: inspect FailureAction after restart"
-expect_eq "part C: web UpdateConfig.FailureAction is continue after restart" "continue" "$action_after"
+expect_eq "part C: web UpdateConfig.FailureAction is pause after restart" "pause" "$action_after"
 
 drift=$(drift_entry web)
 printf '%s\n' "$drift" > "$LOG/114-partC-drift.txt"

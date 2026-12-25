@@ -26,7 +26,7 @@ import (
 func TestRuntimeChangePreservesSpecAndSetsGeneration(t *testing.T) {
 	original := json.RawMessage(`{"Name":"app-web","Labels":{"kedgr.app":"app","custom":"keep"},"TaskTemplate":{"ForceUpdate":7,"ContainerSpec":{"Image":"image@sha256:aa","Env":["TOKEN=hidden"],"Labels":{"kedgr.app":"app"}}},"Mode":{"Replicated":{"Replicas":2}}}`)
 	binding := state.Binding{App: "app", Role: "web", Name: "app-web", ServiceID: "id"}
-	desired, n, err := runtimeSpec(original, binding, "shop", "stage", "op", "restart", nil)
+	desired, n, err := runtimeSpec(original, binding, "shop", "stage", "op", "restart", nil, 0)
 	if err != nil || n != 2 {
 		t.Fatalf("restart: %d %v", n, err)
 	}
@@ -39,12 +39,12 @@ func TestRuntimeChangePreservesSpecAndSetsGeneration(t *testing.T) {
 		t.Fatalf("lost values: %s", desired)
 	}
 	count := 3
-	desired, n, err = runtimeSpec(original, binding, "shop", "stage", "op", "scale", &count)
+	desired, n, err = runtimeSpec(original, binding, "shop", "stage", "op", "scale", &count, 0)
 	if err != nil || n != 3 || !json.Valid(desired) {
 		t.Fatalf("scale %d %v", n, err)
 	}
 	zero := 0
-	desired, n, err = runtimeSpec(original, binding, "shop", "stage", "op", "scale", &zero)
+	desired, n, err = runtimeSpec(original, binding, "shop", "stage", "op", "scale", &zero, 0)
 	if err != nil || n != 0 {
 		t.Fatalf("scale to zero: %d %v", n, err)
 	}
@@ -53,18 +53,18 @@ func TestRuntimeChangePreservesSpecAndSetsGeneration(t *testing.T) {
 		t.Fatalf("scale to zero kept the count: %s", desired)
 	}
 	idle := json.RawMessage(strings.Replace(string(original), `"Replicas":2`, `"Replicas":0`, 1))
-	_, n, err = runtimeSpec(idle, binding, "shop", "stage", "op", "restart", nil)
+	_, n, err = runtimeSpec(idle, binding, "shop", "stage", "op", "restart", nil, 0)
 	if err == nil || err.Error() != "role is stopped" {
 		t.Fatalf("restart at zero: %d %v", n, err)
 	}
 	two := 2
-	_, n, err = runtimeSpec(idle, binding, "shop", "stage", "op", "scale", &two)
+	_, n, err = runtimeSpec(idle, binding, "shop", "stage", "op", "scale", &two, 0)
 	if err != nil || n != 2 {
 		t.Fatalf("scale from zero: %d %v", n, err)
 	}
 }
 
-func TestRuntimeSpecPausesOnFailureOnlyWhenItKeepsTheTasks(t *testing.T) {
+func TestRuntimeSpecSetsTheFailureAction(t *testing.T) {
 	binding := state.Binding{App: "app", Role: "web", Name: "app-web", ServiceID: "id"}
 	const (
 		partly = `{"kedgr.app":"app"}`
@@ -73,24 +73,44 @@ func TestRuntimeSpecPausesOnFailureOnlyWhenItKeepsTheTasks(t *testing.T) {
 	config := func(action string) string {
 		return `{"Parallelism":1,"FailureAction":"` + action + `","Order":"start-first","Monitor":5000000000}`
 	}
+	stopFirst := func(action, delay string) string {
+		return `{"Parallelism":1,"FailureAction":"` + action + `","Order":"stop-first"` + delay + `}`
+	}
 	three := 3
 	for _, tc := range []struct {
 		name, kind, labels string
 		count              *int
+		uptime             time.Duration
 		config, want       string
 	}{
-		{"restart", "restart", all, nil, config("pause"), config("continue")},
-		{"restart without an update config", "restart", all, nil, "", ""},
-		{"scale that labels the tasks", "scale", partly, &three, config("pause"), config("continue")},
-		{"scale that labels the tasks, without an update config", "scale", partly, &three, "", ""},
-		{"scale of labelled tasks", "scale", all, &three, config("pause"), config("pause")},
+		{"restart", "restart", all, nil, 0, config("continue"), config("pause")},
+		{"stop-first restart", "restart", all, nil, 0, stopFirst("continue", ""), stopFirst("pause", `,"Delay":1000000000`)},
+		{"stop-first restart, delay 0", "restart", all, nil, 0, stopFirst("continue", `,"Delay":0`), stopFirst("pause", `,"Delay":1000000000`)},
+		{"stop-first restart with Kedgr's own delay", "restart", all, nil, 0, stopFirst("continue", `,"Delay":1000000000`), stopFirst("pause", `,"Delay":1000000000`)},
+		{"restart with a delay of its own", "restart", all, nil, 0, `{"Parallelism":1,"FailureAction":"pause","Order":"start-first","Delay":30000000000}`, `{"Parallelism":1,"FailureAction":"continue","Order":"start-first","Delay":30000000000}`},
+		{"stop-first restart with a delay of its own", "restart", all, nil, 0, stopFirst("pause", `,"Delay":30000000000`), stopFirst("continue", `,"Delay":30000000000`)},
+		{"restart with a failure ratio", "restart", all, nil, 0, `{"Parallelism":1,"FailureAction":"pause","Order":"start-first","MaxFailureRatio":0.5}`, `{"Parallelism":1,"FailureAction":"continue","Order":"start-first","MaxFailureRatio":0.5}`},
+		{"stop-first restart with a failure ratio", "restart", all, nil, 0, stopFirst("pause", `,"MaxFailureRatio":0.5`), stopFirst("continue", `,"MaxFailureRatio":0.5`)},
+		{"restart with a failure ratio of 0", "restart", all, nil, 0, `{"Parallelism":1,"FailureAction":"continue","Order":"start-first","MaxFailureRatio":0}`, `{"Parallelism":1,"FailureAction":"pause","Order":"start-first","MaxFailureRatio":0}`},
+		{"restart two at a time", "restart", all, nil, 0, `{"Parallelism":2,"FailureAction":"pause","Order":"start-first"}`, `{"Parallelism":2,"FailureAction":"continue","Order":"start-first"}`},
+		{"stop-first restart two at a time", "restart", all, nil, 0, `{"Parallelism":2,"FailureAction":"pause","Order":"stop-first"}`, `{"Parallelism":2,"FailureAction":"continue","Order":"stop-first"}`},
+		{"stop-first restart all at once", "restart", all, nil, 0, `{"Parallelism":0,"FailureAction":"pause","Order":"stop-first"}`, `{"Parallelism":0,"FailureAction":"continue","Order":"stop-first"}`},
+		{"stop-first restart without a parallelism", "restart", all, nil, 0, `{"FailureAction":"pause","Order":"stop-first"}`, `{"FailureAction":"continue","Order":"stop-first"}`},
+		{"restart in Docker's default order, stop-first", "restart", all, nil, 0, `{"Parallelism":1}`, `{"Parallelism":1,"FailureAction":"pause","Delay":1000000000}`},
+		{"restart of an uptime role", "restart", all, nil, time.Minute, config("pause"), config("continue")},
+		{"stop-first restart of an uptime role", "restart", all, nil, time.Minute, stopFirst("pause", ""), stopFirst("continue", "")},
+		{"restart without an update config", "restart", all, nil, 0, "", ""},
+		{"scale that labels the tasks", "scale", partly, &three, 0, config("pause"), config("continue")},
+		{"scale that labels the tasks, stop-first", "scale", partly, &three, 0, stopFirst("pause", ""), stopFirst("continue", "")},
+		{"scale that labels the tasks, without an update config", "scale", partly, &three, 0, "", ""},
+		{"scale of labelled tasks", "scale", all, &three, 0, config("pause"), config("pause")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := `{"Name":"app-web","Labels":{"kedgr.app":"app"},"TaskTemplate":{"ForceUpdate":1,"ContainerSpec":{"Image":"image@sha256:aa","Labels":` + tc.labels + `}},"Mode":{"Replicated":{"Replicas":2}}`
 			if tc.config != "" {
 				raw += `,"UpdateConfig":` + tc.config
 			}
-			got, _, err := runtimeSpec(json.RawMessage(raw+`}`), binding, "shop", "stage", "op", tc.kind, tc.count)
+			got, _, err := runtimeSpec(json.RawMessage(raw+`}`), binding, "shop", "stage", "op", tc.kind, tc.count, tc.uptime)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -122,7 +142,7 @@ func TestRuntimeRejectsForeignIdentityAndBadCount(t *testing.T) {
 		{"missing count", own, nil, "invalid replica count"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, _, err := runtimeSpec(tc.spec, b, "shop", "stage", "op", "scale", tc.count); err == nil || err.Error() != tc.want {
+			if _, _, err := runtimeSpec(tc.spec, b, "shop", "stage", "op", "scale", tc.count, 0); err == nil || err.Error() != tc.want {
 				t.Fatalf("want %q, got %v", tc.want, err)
 			}
 		})
@@ -133,7 +153,7 @@ func TestRuntimeRejectsAServiceOfAnotherProject(t *testing.T) {
 	b := state.Binding{App: "app", Role: "web", Name: "name"}
 	spec := json.RawMessage(`{"Name":"name","Labels":{"kedgr.project":"other"},"TaskTemplate":{"ContainerSpec":{}},"Mode":{"Replicated":{"Replicas":1}}}`)
 	one := 1
-	if _, _, err := runtimeSpec(spec, b, "shop", "stage", "op", "scale", &one); err == nil {
+	if _, _, err := runtimeSpec(spec, b, "shop", "stage", "op", "scale", &one, 0); err == nil {
 		t.Fatal("accepted service of another project")
 	}
 }
@@ -142,7 +162,7 @@ func TestScaleLeavesALabelledTaskTemplateAlone(t *testing.T) {
 	in := json.RawMessage(`{"Name":"app-web","Labels":{"kedgr.project":"shop","kedgr.environment":"stage","kedgr.app":"app","kedgr.role":"web","kedgr.operation":"deploy1","custom":"keep"},"TaskTemplate":{"ForceUpdate":7,"ContainerSpec":{"Image":"image@sha256:aa","Env":["TOKEN=hidden"],"Labels":{"kedgr.project":"shop","kedgr.environment":"stage","kedgr.app":"app","kedgr.role":"web","kedgr.operation":"deploy1"}}},"Mode":{"Replicated":{"Replicas":2}}}`)
 	b := state.Binding{App: "app", Role: "web", Name: "app-web", ServiceID: "id"}
 	three := 3
-	out, n, err := runtimeSpec(in, b, "shop", "stage", "op", "scale", &three)
+	out, n, err := runtimeSpec(in, b, "shop", "stage", "op", "scale", &three, 0)
 	if err != nil || n != 3 {
 		t.Fatalf("scale: n=%d err=%v", n, err)
 	}
@@ -164,7 +184,7 @@ func TestScaleLeavesALabelledTaskTemplateAlone(t *testing.T) {
 		t.Fatalf("replicas = %v, want 3", outObj["Mode"])
 	}
 
-	restarted, n, err := runtimeSpec(in, b, "shop", "stage", "op", "restart", nil)
+	restarted, n, err := runtimeSpec(in, b, "shop", "stage", "op", "restart", nil, 0)
 	if err != nil || n != 2 {
 		t.Fatalf("restart: n=%d err=%v", n, err)
 	}
@@ -201,7 +221,7 @@ func TestScaleStampsATemplateThatLacksKedgrLabels(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := json.RawMessage(`{"Name":"app-web","TaskTemplate":{"ContainerSpec":` + tc.container + `},"Mode":{"Replicated":{"Replicas":1}}}`)
-			out, n, err := runtimeSpec(in, b, "shop", "stage", "op", "scale", &three)
+			out, n, err := runtimeSpec(in, b, "shop", "stage", "op", "scale", &three, 0)
 			if err != nil || n != 3 {
 				t.Fatalf("scale: n=%d err=%v", n, err)
 			}
@@ -236,7 +256,7 @@ func TestScaleStampsATemplateThatLacksKedgrLabels(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := json.RawMessage(`{"Name":"app-web","TaskTemplate":{"ContainerSpec":` + tc.container + `},"Mode":{"Replicated":{"Replicas":1}}}`)
-			if _, _, err := runtimeSpec(in, b, "shop", "stage", "op", "scale", &three); err == nil || err.Error() != "service ownership mismatch" {
+			if _, _, err := runtimeSpec(in, b, "shop", "stage", "op", "scale", &three, 0); err == nil || err.Error() != "service ownership mismatch" {
 				t.Fatalf("err = %v, want service ownership mismatch", err)
 			}
 		})
