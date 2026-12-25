@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"kedgr/internal/agentclient"
 )
@@ -275,7 +276,7 @@ func parseHidingValues(fs *flag.FlagSet, args []string) error {
 func quotingRefusal(fs *flag.FlagSet, arg string) string {
 	name, value, inline := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
 	switch f := fs.Lookup(name); {
-	case f == nil && strings.ContainsAny(name, " \t\r\n"):
+	case f == nil && strings.ContainsFunc(name, unicode.IsSpace):
 		return "flag provided but not defined: -" + strings.TrimLeft(shownFlagName(arg), "-")
 	case f != nil && inline && value != "" && !flagTakesValue(f):
 		if _, err := strconv.ParseBool(value); err != nil {

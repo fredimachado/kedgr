@@ -12,7 +12,7 @@ import (
 	"kedgr/internal/agentclient"
 )
 
-// A flag before the command is refused before an alias, the config or a target is looked at, and what is attached to it is not shown.
+// A flag before the command is refused before an alias, the config or a target is looked at, and only its name is shown.
 func TestAFlagBeforeTheCommandIsRefused(t *testing.T) {
 	isolatedUserConfig(t)
 	t.Chdir(t.TempDir())
@@ -25,24 +25,23 @@ func TestAFlagBeforeTheCommandIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	const context = "--context goes after the command: kedgr ps --context PROJECT/ENVIRONMENT"
-	const attached = "--context=... goes after the command: kedgr ps --context PROJECT/ENVIRONMENT"
 	other := func(flag string) string { return flag + " goes after the command: kedgr COMMAND " + flag }
 	for _, tc := range []struct {
 		args []string
 		want string
 	}{
 		{[]string{"--context", "shop/prod", "ps"}, context},
-		{[]string{"--context=shop/prod", "ps"}, attached},
+		{[]string{"--context=shop/prod", "ps"}, context},
 		{[]string{"--context", "shop/prod", "ps", "-e", "dev"}, context},
-		{[]string{"--context=shop/prod", "ps", "-e", "dev"}, attached},
+		{[]string{"--context=shop/prod", "ps", "-e", "dev"}, context},
 		{[]string{"--context", "shop/prod", "ps", "--project", "demo", "-e", "dev"}, context},
-		{[]string{"--context=shop/prod", "ps", "--project", "demo"}, attached},
-		{[]string{"--context=shop/prod", "config", "validate"}, attached},
+		{[]string{"--context=shop/prod", "ps", "--project", "demo"}, context},
+		{[]string{"--context=shop/prod", "config", "validate"}, context},
 		{[]string{"--context shop/prod", "ps"}, context},
 		{[]string{"-e", "dev", "ps"}, other("-e")},
 		{[]string{"--project", "demo", "ps", "-e", "dev"}, other("--project")},
 		{[]string{"--json", "ps", "-e", "dev"}, other("--json")},
-		{[]string{"--token=hunter2", "ps", "-e", "dev"}, other("--token=...")},
+		{[]string{"--token=hunter2", "ps", "-e", "dev"}, other("--token")},
 		{[]string{"--version"}, other("--version")},
 	} {
 		for _, config := range []string{ingressCLIConfig(t, server.URL), broken} {

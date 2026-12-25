@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"syscall"
+	"unicode"
 )
 
 // ConnectionMessage describes a transport failure without exposing the request URL or credentials.
@@ -63,7 +64,7 @@ func ShownFlagName(arg string) string {
 	if !strings.HasPrefix(arg, "-") {
 		return arg
 	}
-	if i := strings.IndexAny(arg, "= \t\r\n"); i >= 0 {
+	if i := strings.IndexFunc(arg, func(r rune) bool { return r == '=' || unicode.IsSpace(r) }); i >= 0 {
 		if arg[i] == '=' {
 			return TerminalSafe(arg[:i]) + "=..."
 		}

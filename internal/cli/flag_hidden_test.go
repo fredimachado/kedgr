@@ -33,6 +33,15 @@ func TestRefusalHidesAttachedValue(t *testing.T) {
 	}
 }
 
+// A pasted line can hold a non-breaking space where a space was meant.
+func TestRefusalCutsAtANonBreakingSpace(t *testing.T) {
+	flagValueFixture(t)
+	code, out, errs := runCLI("restart", "api", "--token\u00a0CANARY")
+	if want := "unknown flag --token\nusage: kedgr restart APP [flags]\n"; code != 2 || out != "" || errs != want {
+		t.Errorf("exit %d, stdout %q, stderr %q, want exit 2 and %q", code, out, errs, want)
+	}
+}
+
 // The commands on the flag package refuse in its words, and report the first word that is wrong.
 func TestFlagSetRefusalWithoutValue(t *testing.T) {
 	flagValueFixture(t)
@@ -44,6 +53,7 @@ func TestFlagSetRefusalWithoutValue(t *testing.T) {
 		{[]string{"setup", "--json CANARY"}, "flag provided but not defined: -json\n" + setupUsage},
 		{[]string{"setup", "--zz CANARY", "--help"}, "flag provided but not defined: -zz\n" + setupUsage},
 		{[]string{"setup", "-e", "dev", "--zz", "--json=CANARY"}, "flag provided but not defined: -zz\n" + setupUsage},
+		{[]string{"setup", "--token\u00a0CANARY"}, "flag provided but not defined: -token\n" + setupUsage},
 		{[]string{"setup", "--json="}, `invalid boolean value "" for -json: parse error` + "\n" + setupUsage},
 	} {
 		if code, out, errs := runCLI(tc.args...); code != 2 || out != "" || errs != tc.want+"\n" {

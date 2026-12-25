@@ -81,9 +81,9 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		return 0
 	}
 	if strings.HasPrefix(cmd, "-") {
-		name := shownFlagName(cmd)
+		name := strings.TrimSuffix(shownFlagName(cmd), "=...") // The example may not suggest the = form.
 		example := "kedgr COMMAND " + name
-		if strings.TrimSuffix(name, "=...") == "--context" {
+		if name == "--context" {
 			example = "kedgr ps --context PROJECT/ENVIRONMENT"
 		}
 		return refuseUsage(errout, name+" goes after the command: "+example, topLevelUsage(), false)
