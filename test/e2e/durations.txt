@@ -128,3 +128,4 @@
 142-stop-first-retry 244
 143-cloudflare-use-manual 120
 144-restart-keeps-old 260
+145-shell-completion 10

@@ -13,6 +13,7 @@ usage: kedgr <command> [arguments]
   state-restore  Rebuild agent state from a snapshot
   agent          Run the agent or create an offline token
   node           Serve this server's Docker to the control agent
+  completion     Print the shell completion script
   config         Validate or show the manifest, or print its JSON Schema
   versions       List an image app's registry tags
   promote        Deploy an applied release from another environment

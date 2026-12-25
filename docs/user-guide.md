@@ -5251,6 +5251,7 @@ Using `--allow-recreate`, `--adopt`, `--replace-existing` or `--revert-schema` a
 | `config show` | `-e`, `--manifest-dir`, `--json`, `--origin` | Print the merged manifest. With `--origin`, one line per value with the file and line that set it, or `default`. |
 | `config schema` | `--overlay` | Print a JSON Schema (draft-07) of the manifest, or with `--overlay` of an overlay, for an editor. Needs no `-e`. |
 | `docs` | an optional section name | Print the manifest reference, or one section of it, such as `docs backups`. |
+| `completion SHELL` | none | Print the script that completes Kedgr in `bash`, `zsh`, `fish` or `powershell`; see [Shell completion](#shell-completion). |
 | `skill print`, `skill install` | `--dir DIR` or `--user` for install | Print the version-stamped Kedgr skill or install it under `.agents/skills` by default. |
 | `agent token` | `--project`, `-e`, `--agent`, `--name`, `--scope read\|deploy\|admin`, `--config` | Make a token offline and print it once, with its digest and the object for the `tokens` list of `agent.json`, and a `context add` line for another machine. No agent, no network. To make a token on a running agent, use `token create`. |
 | `key id FILE` | none | Print the ID of the key that a key file holds, and nothing else, for example to check a copy before you [put it back](#rotate-the-encryption-key). It reads only that file. |
@@ -5262,6 +5263,32 @@ Using `--allow-recreate`, `--adopt`, `--replace-existing` or `--revert-schema` a
 | `mcp` | `-e`, `--project`, `--config`, `--manifest-dir` | The MCP server on standard input and output. |
 
 `setup`, `migrate` and `server drain|activate|remove` are the commands that use SSH. They use your own `ssh` with key login, need root or passwordless `sudo` on the server ([how to check and set up both](#log-in-with-a-key-and-sudo-without-a-password)), and are not available through the API or MCP. `setup` is not recorded in the agent's audit log (the server's SSH and `sudo` logs record it); `server drain`, `activate` and `remove` log to the agent server's journal under `kedgr-server`; the requests `migrate` makes to the agents are audited. `context` manages local configuration and links; only `context list --check` contacts agents. `cloudflare login`, `accounts`, `zones`, `logout`, and bare `cloudflare status` run locally without contacting agents or MCP; `cloudflare connect`, `cloudflare status --context`, `cloudflare rotate`, and `cloudflare disconnect` talk to both Cloudflare and the selected agent's admin API (never through MCP). Any other command that talks to an agent does so through the agent's API.
+
+#### Shell completion
+
+With completion loaded, Tab completes Kedgr's commands, subcommands and flags. Where Kedgr has nothing to offer, such as for an app name or a file name, the shell completes file names as usual. The script that `kedgr completion SHELL` prints runs the `kedgr` on your `PATH`, which reads no configuration, manifest or credential and contacts nothing. A manifest's aliases are not completed.
+
+```sh
+# bash
+eval "$(kedgr completion bash)"                        # this shell
+echo 'eval "$(kedgr completion bash)"' >> ~/.bashrc    # every new shell
+
+# zsh, after compinit
+eval "$(kedgr completion zsh)"
+echo 'eval "$(kedgr completion zsh)"' >> ~/.zshrc
+
+# fish
+kedgr completion fish | source
+kedgr completion fish > ~/.config/fish/completions/kedgr.fish
+```
+
+```powershell
+# PowerShell, this session and then every new one
+kedgr completion powershell | Out-String | Invoke-Expression
+if (!(Test-Path $PROFILE)) { New-Item -ItemType File -Force $PROFILE }; Add-Content $PROFILE 'kedgr completion powershell | Out-String | Invoke-Expression'
+```
+
+PowerShell runs a profile only when its execution policy allows scripts. Windows PowerShell 5.1 offers nothing when the word being typed is only `-` or `--`: type one more letter of the flag.
 
 ### Exit codes
 

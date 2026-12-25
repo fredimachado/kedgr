@@ -40,3 +40,5 @@ test/e2e/scenarios/131-cloudflare-login.sh	Session saved in test file store.	The
 test/e2e/scenarios/139-cloudflare-guided.sh	setup of	The result line joins the action "setup" and " of " with the project's name.
 test/e2e/scenarios/139-cloudflare-guided.sh	Accepted publickey	The SSH server of the fixture logs it for a login.
 test/e2e/scenarios/139-cloudflare-guided.sh	Starting session	The SSH server of the fixture logs it for a session.
+test/e2e/scenarios/145-shell-completion.sh	deploy describe destroy	The scenario joins the candidates that completion lists.
+test/e2e/scenarios/145-shell-completion.sh	delete generate import list rm set	The scenario joins the candidates that completion lists.
