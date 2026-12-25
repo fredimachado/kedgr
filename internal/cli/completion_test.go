@@ -28,6 +28,8 @@ func completionFileForms(t *testing.T) map[string]map[string]bool {
 	forms["history APP"] = forms["history"]
 	// In history APP --diff RELEASE [BASE], BASE is an argument after a flag's value.
 	forms["history APP BASE"] = forms["history"]
+	// Bare lock runs lock status.
+	forms["lock"] = forms["lock status"]
 	// The usage line brackets accept public_ports, and checks refuses --cluster with it.
 	accept := maps.Clone(forms["checks"])
 	delete(accept, "--cluster")
@@ -78,7 +80,7 @@ func TestCompletionCandidates(t *testing.T) {
 		{"de", "deploy describe destroy"},
 		{"comp", "completion"},
 		{"secret ", secrets},
-		{"secret set NAME --", "--config --dry-run --json --manifest-dir --project --registry"},
+		{"secret set NAME --", "--config --dry-run --help --json --manifest-dir --project --registry"},
 		{"deploy --diff --dr", "--dry-run"},
 		{"deploy api --diff --j", "--json"},
 		{"history api --diff --j", ""},
@@ -90,7 +92,7 @@ func TestCompletionCandidates(t *testing.T) {
 		{"deploy -e dev --js", "--json"},
 		{"lock acquire -m ", ""},
 		{"lock acquire -m x --mess", ""},
-		{"lock acquire --message x -", "--config --dry-run --json --project -e"},
+		{"lock acquire --message x -", "--config --dry-run --help --json --project -e -h"},
 		{"exec api -i --int", ""},
 		{"logs api -f --fol", ""},
 		{"exec api -- ", ""},
@@ -122,6 +124,14 @@ func TestCompletionCandidates(t *testing.T) {
 		{"setup --binary x --bi", "--binary"},
 		{"setup --listen 10.0.0.1:7710 --li", ""},
 		{"nosuch --", ""},
+		{"deploy --he", "--help"},
+		{"deploy api -h", "-h"},
+		{"deploy -h --he", ""},
+		{"docs --h", "--help"},
+		{"help -", "--help -h"},
+		{"help deploy --he", ""},
+		{"server drain s1 --he", "--help"},
+		{"lock -e dev --j", "--json"},
 		{"deploy ", ""},
 		{"__", ""},
 		{"probe", ""},
@@ -182,10 +192,20 @@ func TestCompletionMatchesHelp(t *testing.T) {
 			help = append(help, form.words[1])
 		}
 		_, out, errs := runCLI(help...)
-		listed := strings.FieldsFunc(out, func(r rune) bool { return strings.ContainsRune(" \n[]()|", r) })
-		for _, flag := range completionCandidates(completionForms, "-", line) {
+		listed := strings.FieldsFunc(out, func(r rune) bool { return strings.ContainsRune(" \n[]()|,", r) })
+		offeredFlags := completionCandidates(completionForms, "-", line)
+		// The help flags are no form's own, and server's help does not list them: the command must take them.
+		for _, flag := range []string{"--help", "-h"} {
+			if code, usage, refused := runCLI(append(slices.Clone(line), flag)...); code != 0 || !strings.HasPrefix(usage, "usage: ") {
+				t.Errorf("%q %s: exit %d, stderr %q", line, flag, code, refused)
+			}
+			if !slices.Contains(offeredFlags, flag) {
+				t.Errorf("%q does not offer %s", form.words, flag)
+			}
+		}
+		for _, flag := range offeredFlags {
 			checked++
-			if !slices.Contains(listed, flag) {
+			if flag != "--help" && flag != "-h" && !slices.Contains(listed, flag) {
 				t.Errorf("%q offers %s, which %q does not list (stderr %q)", form.words, flag, help, errs)
 			}
 		}

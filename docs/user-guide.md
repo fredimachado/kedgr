@@ -5271,7 +5271,7 @@ With completion loaded, Tab completes Kedgr's commands, subcommands and flags. W
 ```sh
 # bash
 eval "$(kedgr completion bash)"                        # this shell
-echo 'eval "$(kedgr completion bash)"' >> ~/.bashrc    # every new shell
+echo 'eval "$(kedgr completion bash)"' >> ~/.bashrc    # every new shell; a macOS login shell reads ~/.bash_profile instead
 
 # zsh, after compinit
 eval "$(kedgr completion zsh)"
@@ -5279,7 +5279,7 @@ echo 'eval "$(kedgr completion zsh)"' >> ~/.zshrc
 
 # fish
 kedgr completion fish | source
-kedgr completion fish > ~/.config/fish/completions/kedgr.fish
+mkdir -p $__fish_config_dir/completions; and kedgr completion fish > $__fish_config_dir/completions/kedgr.fish
 ```
 
 ```powershell

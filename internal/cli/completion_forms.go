@@ -62,6 +62,7 @@ var completionForms = []completionForm{
 	{words: []string{"key", "id", "FILE"}, flags: map[string]bool{}},
 	{words: []string{"key", "rotate"}, flags: map[string]bool{"--config": true, "--dry-run": false, "--json": false, "--project": true, "-e": true}},
 	{words: []string{"key", "save", "FILE"}, flags: map[string]bool{"--json": false}},
+	{words: []string{"lock"}, flags: map[string]bool{"--config": true, "--json": false, "--project": true, "-e": true}},
 	{words: []string{"lock", "acquire"}, flags: map[string]bool{"--config": true, "--dry-run": false, "--json": false, "--message": true, "--project": true, "-e": true, "-m": true}},
 	{words: []string{"lock", "release"}, flags: map[string]bool{"--config": true, "--dry-run": false, "--json": false, "--project": true, "-e": true}},
 	{words: []string{"lock", "status"}, flags: map[string]bool{"--config": true, "--json": false, "--project": true, "-e": true}},

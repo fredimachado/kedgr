@@ -55,21 +55,22 @@ func completionCandidates(forms []completionForm, partial string, words []string
 	}
 	var candidates []string
 	switch {
-	case len(positional) > 0 && positional[0] == "help":
-		candidates = helpCandidates(forms, positional[1:])
-	case len(positional) == 1 && positional[0] == "completion":
-		candidates = slices.Collect(maps.Keys(completionScripts))
 	case strings.HasPrefix(partial, "-"):
 		for _, form := range forms {
 			if len(form.words) != len(positional) || !form.matches(positional) {
 				continue
 			}
-			for flag := range form.flags {
+			// Every command takes the help flags, so no form lists them.
+			for _, flag := range append(slices.Collect(maps.Keys(form.flags)), "--help", "-h") {
 				if !used[completionFlag(flag)] || flagRepeats(positional, flag) {
 					candidates = append(candidates, flag)
 				}
 			}
 		}
+	case len(positional) > 0 && positional[0] == "help":
+		candidates = helpCandidates(forms, positional[1:])
+	case len(positional) == 1 && positional[0] == "completion":
+		candidates = slices.Collect(maps.Keys(completionScripts))
 	default:
 		candidates = nextWords(forms, positional)
 	}
@@ -102,8 +103,11 @@ func helpCandidates(forms []completionForm, given []string) []string {
 
 // completionFlag is one name for the spellings of a flag.
 func completionFlag(flag string) string {
-	if flag == "-f" {
+	switch flag {
+	case "-f":
 		return "--follow"
+	case "-h":
+		return "--help"
 	}
 	return canonicalFlag(flag)
 }

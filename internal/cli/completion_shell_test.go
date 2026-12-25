@@ -167,14 +167,14 @@ _kedgr_complete() {
 	// zsh completes only in a terminal, so the function is called with what the completion system gives it.
 	t.Run("zsh", func(t *testing.T) {
 		exe := lookShell(t, "zsh")
-		const script = `compdef() { : }
+		const script = `compdef() { [[ $2 == kedgr ]] && registered=$1 }
 compadd() { shift; print -r -- "$@" }
 _default() { print -r -- only-file.txt }
 eval "$(kedgr completion zsh)"
 words=("${(@s: :)LINE}")
 CURRENT=$#words
 PREFIX=$words[CURRENT]
-_kedgr
+${registered:?no completion is registered for kedgr}
 `
 		for _, c := range shellCompletions {
 			if got := strings.TrimSpace(s.run(t, "", []string{"LINE=" + c.line}, exe, "-f", "-c", script)); got != c.want {
