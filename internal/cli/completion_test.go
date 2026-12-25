@@ -25,7 +25,6 @@ func completionFileForms(t *testing.T) map[string]map[string]bool {
 	maps.DeleteFunc(forms, func(form string, _ map[string]bool) bool { return strings.HasPrefix(form, "agent setup-probe ") })
 	// The usage line brackets [APP], which ends the form before it.
 	forms["deploy APP"] = forms["deploy"]
-	forms["history APP"] = forms["history"]
 	// In history APP --diff RELEASE [BASE], BASE is an argument after a flag's value.
 	forms["history APP BASE"] = forms["history"]
 	// Bare lock runs lock status.
@@ -37,6 +36,16 @@ func completionFileForms(t *testing.T) map[string]map[string]bool {
 	// The three server actions share one parser table, but only drain accepts --timeout.
 	delete(forms["server activate NAME"], "--timeout")
 	delete(forms["server remove NAME"], "--timeout")
+	// A family such as secret takes the help flags before its subcommand, which needs a form of its own.
+	for _, form := range slices.Collect(maps.Keys(forms)) {
+		words := strings.Fields(form)
+		for i := 1; i < len(words); i++ {
+			family := strings.Join(words[:i], " ")
+			if !unicode.IsUpper(rune(words[i][0])) && forms[family] == nil {
+				forms[family] = map[string]bool{}
+			}
+		}
+	}
 	return forms
 }
 
@@ -118,7 +127,19 @@ func TestCompletionCandidates(t *testing.T) {
 		{"agent ", "token"},
 		{"ps --a", "--all"},
 		{"ps --all --a", ""},
-		{"restart --", ""},
+		// A flag may stand before the arguments, but not before a subcommand.
+		{"restart --ro", "--role"},
+		{"logs --he", "--help"},
+		{"logs --fo", "--follow"},
+		{"completion --he", "--help"},
+		{"scale --repl", "--replicas"},
+		{"secret set --reg", "--registry"},
+		{"key save --j", "--json"},
+		{"exec --int", "--interactive"},
+		{"server drain --t", "--timeout"},
+		{"secret -", "--help -h"},
+		{"checks accept -", "--help -h"},
+		{"-", ""},
 		{"deploy --version v1 --vers", "--version"},
 		{"deploy api --version v1 --vers", ""},
 		{"setup --binary x --bi", "--binary"},

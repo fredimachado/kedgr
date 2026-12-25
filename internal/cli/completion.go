@@ -17,6 +17,10 @@ type completionForm struct {
 
 func isFormArgument(word string) bool { return unicode.IsUpper([]rune(word)[0]) }
 
+func allFormArguments(words []string) bool {
+	return !slices.ContainsFunc(words, func(word string) bool { return !isFormArgument(word) })
+}
+
 // matches reports whether the positional words typed so far can be the start of the form.
 func (f completionForm) matches(positional []string) bool {
 	if len(positional) > len(f.words) {
@@ -57,7 +61,8 @@ func completionCandidates(forms []completionForm, partial string, words []string
 	switch {
 	case strings.HasPrefix(partial, "-"):
 		for _, form := range forms {
-			if len(form.words) != len(positional) || !form.matches(positional) {
+			// A flag may stand before the arguments, not before a subcommand.
+			if !form.matches(positional) || !allFormArguments(form.words[len(positional):]) {
 				continue
 			}
 			// Every command takes the help flags, so no form lists them.
