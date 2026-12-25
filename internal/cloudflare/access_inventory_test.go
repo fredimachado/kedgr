@@ -230,6 +230,7 @@ func listOf(item string) cannedAnswer {
 func TestAccessInventoryDoubtsListItems(t *testing.T) {
 	const destinations, links = `"destinations":[{"type":"public","uri":"a.example.com"}]`, `"policies":[{"id":"` + accessID + `","precedence":1}]`
 	const private = `"destinations":[{"type":"private","cidr":"192.0.2.0/24"}]`
+	const mixed = `"destinations":[{"type":"private","cidr":"192.0.2.0/24"},{"type":"public","uri":"b.example.com"}]`
 	elsewhere := strings.Replace(appJSON, "a.example.com", "b.example.com", 1)
 	for _, tc := range []struct {
 		name, app string
@@ -239,6 +240,8 @@ func TestAccessInventoryDoubtsListItems(t *testing.T) {
 		{"private destination with a domain", strings.Replace(appJSON, destinations, `"domain":"b.example.com",`+private, 1), true},
 		{"private destination without a domain", strings.Replace(appJSON, destinations, private, 1), false},
 		{"private destination with an empty domain", strings.Replace(appJSON, destinations, `"domain":"",`+private, 1), false},
+		{"private and public destination with a domain", strings.Replace(appJSON, destinations, `"domain":"b.example.com",`+mixed, 1), true},
+		{"private and public destination without a domain", strings.Replace(appJSON, destinations, mixed, 1), false},
 		{"no destination and no domain", strings.Replace(appJSON, destinations, `"destinations":[]`, 1), false},
 		{"destinations null", strings.Replace(appJSON, destinations, `"destinations":null`, 1), false},
 		{"destinations an object", strings.Replace(appJSON, destinations, `"destinations":{}`, 1), false},

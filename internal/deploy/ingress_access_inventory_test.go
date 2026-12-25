@@ -93,36 +93,43 @@ func TestAccessPlanFindsForeignClaims(t *testing.T) {
 	}
 }
 
-// TestAccessPlanFindsClaimByUnlistedDomain gives an application a private destination and the wanted hostname as its
-// domain, which only a read by ID shows. The fake stores neither, so the client's transport edits its answers.
+// TestAccessPlanFindsClaimByUnlistedDomain gives an application the wanted hostname as its domain, which only a read by
+// ID shows. The fake stores neither a domain nor a private destination, so the client's transport edits its answers.
 func TestAccessPlanFindsClaimByUnlistedDomain(t *testing.T) {
 	const marker = "marker.example.com"
-	w := newAccessWorld(t)
-	w.otp()
-	a := w.app("manual", marker, "24h", w.policy("manual", emailRule("m@example.com")).ID)
-	w.f.api.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		resp, err := http.DefaultTransport.RoundTrip(r)
-		if err != nil {
-			return nil, err
-		}
-		body, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if err != nil {
-			return nil, err
-		}
-		domain := ""
-		if strings.HasSuffix(r.URL.Path, "/access/apps/"+a.ID) {
-			domain = `"domain":"` + accessHost + `",`
-		}
-		body = bytes.Replace(body, []byte(`"destinations":[{"type":"public","uri":"`+marker+`"}]`),
-			[]byte(domain+`"destinations":[{"type":"private","hostname":"`+accessHost+`"}]`), 1)
-		resp.Body, resp.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
-		return resp, nil
-	})}
-	block := accessBlock(map[string]manifest.AccessPolicy{"family": {Emails: []string{"a@example.com"}}})
-	work := w.plan(block, []RouteWant{protectedWant(accessHost, "api", "family")}, false, false)
-	if want := []string{"Access application for " + accessHost + " is used by another configuration"}; !reflect.DeepEqual(work.Plan.Conflicts, want) {
-		t.Errorf("conflicts %q, want %q", work.Plan.Conflicts, want)
+	const private = `{"type":"private","hostname":"` + accessHost + `"}`
+	for name, destinations := range map[string]string{
+		"private destination":            private,
+		"private and public destination": private + `,{"type":"public","uri":"` + accessUnrelated + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newAccessWorld(t)
+			w.otp()
+			a := w.app("manual", marker, "24h", w.policy("manual", emailRule("m@example.com")).ID)
+			w.f.api.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				resp, err := http.DefaultTransport.RoundTrip(r)
+				if err != nil {
+					return nil, err
+				}
+				body, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if err != nil {
+					return nil, err
+				}
+				domain := ""
+				if strings.HasSuffix(r.URL.Path, "/access/apps/"+a.ID) {
+					domain = `"domain":"` + accessHost + `",`
+				}
+				body = bytes.Replace(body, []byte(`"destinations":[{"type":"public","uri":"`+marker+`"}]`), []byte(domain+`"destinations":[`+destinations+`]`), 1)
+				resp.Body, resp.ContentLength = io.NopCloser(bytes.NewReader(body)), int64(len(body))
+				return resp, nil
+			})}
+			block := accessBlock(map[string]manifest.AccessPolicy{"family": {Emails: []string{"a@example.com"}}})
+			work := w.plan(block, []RouteWant{protectedWant(accessHost, "api", "family")}, false, false)
+			if want := []string{"Access application for " + accessHost + " is used by another configuration"}; !reflect.DeepEqual(work.Plan.Conflicts, want) {
+				t.Errorf("conflicts %q, want %q", work.Plan.Conflicts, want)
+			}
+		})
 	}
 }
 

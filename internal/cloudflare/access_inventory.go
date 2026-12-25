@@ -78,11 +78,14 @@ func listedAppUse(raw json.RawMessage) (AccessAppUse, bool) {
 	if accessObject(raw, &use) != nil || use.Name == "" || use.Destinations == nil || use.Policies == nil {
 		return AccessAppUse{}, false
 	}
-	// Only a public destination has a URI. Other types name a network, a Worker or an MCP server instead.
-	hidden := slices.ContainsFunc(use.Destinations, func(d AccessDestination) bool { return d.URI == "" && (d.Type == "" || d.Type == "public") })
-	// Without a domain or a URI the item leaves out the primary hostname. Missing self_hosted_domains hide nothing:
-	// Cloudflare documents them as a copy of the public destinations' URIs.
-	named := use.Domain != "" || slices.ContainsFunc(use.Destinations, func(d AccessDestination) bool { return d.URI != "" })
+	// One visible hostname does not mean that all are visible. Without a domain, the item is complete only when it has a
+	// destination and every destination has a URI. With one, only a public destination needs a URI: other types name a
+	// network, a Worker or an MCP server instead. Missing self_hosted_domains hide nothing: Cloudflare documents them as a
+	// copy of the public destinations' URIs.
+	named := use.Domain != "" || len(use.Destinations) > 0
+	hidden := slices.ContainsFunc(use.Destinations, func(d AccessDestination) bool {
+		return d.URI == "" && (use.Domain == "" || d.Type == "" || d.Type == "public")
+	})
 	invalid := slices.ContainsFunc(use.Policies, func(l AccessPolicyLink) bool { return !validAccessID(l.ID) })
 	return use, named && !hidden && !invalid
 }
