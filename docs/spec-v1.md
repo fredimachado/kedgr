@@ -562,7 +562,7 @@ The fields are `image` (required), `account_id` and `api_token_secret` (optional
 
 The ingress plan carries `account_id` and `account_source` (`manifest`, `credential` or `applied_ingress`), and `approvals` shows both. Approving a held request after either one changed fails with `the plan changed since it was requested; ask for a new request`. `cloudflare connect` uses the account of the manifest, `--account-id` or the environment's records. With none of these it uses the only eligible account, and with several it asks for `--account-id`. A token typed for a manifest without `account_id` is [checked](#credentials) against the account of applied ingress. Before a first apply it is stored unchecked.
 
-Omitting either field is not in a release yet: `min_version` can name the release that ships it once it is out.
+Omitting either field needs a CLI and agent of v3.4.0-rc.1 or later: set `min_version` to at least 3.4.0-rc.1.
 
 - **One tunnel per environment.** Every published app in the environment shares it.
 - **A hostname belongs to one role.** The same hostname on two roles fails validation.
