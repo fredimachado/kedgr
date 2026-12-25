@@ -4,8 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+
+	"kedgr/internal/keycopy"
+	"kedgr/internal/state"
 )
 
 // Kedgr is the fake kedgr's part of the shared state.
@@ -18,6 +23,14 @@ type Kedgr struct {
 	FailText string     `json:"fail_text"`   // when set, the failing secret list prints this on stdout
 	FailErr  string     `json:"fail_stderr"` // when set, the failing secret list prints this on stderr and nothing on stdout
 	ListText string     `json:"list_output"` // when set, secret list prints this in place of Stored
+	KeySave  *KeySave   `json:"key_save"`    // when set, key save answers this and saves nothing
+}
+
+// KeySave is the answer of a key save that does not reach the key folder.
+type KeySave struct {
+	Stdout string `json:"stdout"`
+	Stderr string `json:"stderr"`
+	Code   int    `json:"code"`
 }
 
 // KedgrSet is one secret set call.
@@ -92,6 +105,28 @@ func runKedgr(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stdout, string(data))
 		return 0
+	case len(args) == 4 && args[0] == "key" && args[1] == "save" && args[3] == "--json":
+		if answer := fx.st.Kedgr.KeySave; answer != nil {
+			fmt.Fprint(stdout, answer.Stdout)
+			fmt.Fprint(stderr, answer.Stderr)
+			return answer.Code
+		}
+		path, created, err := keySave(fx, args[2])
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		status := "already_saved"
+		if created {
+			status = "saved"
+		}
+		data, err := json.MarshalIndent(map[string]string{"status": status, "path": path}, "", "  ")
+		if err != nil {
+			fx.violate(err.Error())
+			return 99
+		}
+		fmt.Fprintln(stdout, string(data))
+		return 0
 	case secretSetArgs(args):
 		data, err := io.ReadAll(stdin)
 		if err != nil {
@@ -114,6 +149,31 @@ func runKedgr(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	fx.violate("unsupported kedgr command")
 	return 99
+}
+
+// keySave keeps file in the key folder of the test's home with the real keycopy, after the checks of the real command.
+func keySave(fx *fixture, file string) (string, bool, error) {
+	id, keyID, ok := keycopy.ParseFileName(filepath.Base(file))
+	if !ok {
+		fx.violate("key save needs the name of a key copy")
+	}
+	key, err := os.ReadFile(file)
+	if err != nil {
+		return "", false, err
+	}
+	fx.checkEnvironment("kedgr", "the key", string(key))
+	holds, err := state.KeyIDOfBytes(key)
+	if err != nil {
+		return "", false, fmt.Errorf("%s is not a usable key file: key must contain exactly 32 bytes", file)
+	}
+	if holds != keyID {
+		return "", false, fmt.Errorf("%s holds key %s, not key %s of its name", file, holds, keyID)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", false, err
+	}
+	return keycopy.Save(home, id, key)
 }
 
 // TrimLine drops one trailing LF or CRLF, as kedgr secret set does with piped input.

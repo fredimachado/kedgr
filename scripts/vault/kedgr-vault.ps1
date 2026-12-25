@@ -11,6 +11,7 @@ class VaultFailure : Exception {
 
 $usage = @(
     'usage: kedgr-vault keys [--project PROJECT] [-e ENV] [--folder NAME | --no-folder]'
+    '     kedgr-vault keys get [--project PROJECT] [-e ENV]'
     '     kedgr-vault secret new NAME -e ENV [--paste | [--format hex|alnum] [--bytes N]] [--registry HOST] [--replace] [--folder NAME | --no-folder]'
     '     kedgr-vault secret from-vault NAME -e ENV [--registry HOST]'
 ) -join [Environment]::NewLine
@@ -220,6 +221,16 @@ function New-Note([string]$Note, [string]$Text, [object[]]$Fields) {
     Invoke-BwCreate 'create the note' 'item' $json
 }
 
+# Returns the one item of $Items, all named $Note, when it is a personal Secure Note.
+function Select-KeyNote([object[]]$Items, [string]$Note) {
+    if ($Items.Count -gt 1) { throw [VaultFailure]::new("the vault has $($Items.Count) items named `"$Note`"") }
+    if (-not (Test-PersonalNote $Items[0])) {
+        throw [VaultFailure]::new("the vault item `"$Note`" is not a personal Secure Note")
+    }
+    Assert-BwId 'list items' $Items[0]['id']
+    return $Items[0]
+}
+
 function Resolve-EnvNote([string]$Project, [string]$Env) {
     $note = "kedgr $Project/$Env key"
     $items = @(Find-Items $note)
@@ -232,49 +243,59 @@ function Resolve-EnvNote([string]$Project, [string]$Env) {
             $item = New-Note $note $text @()
             return @{Item = $item; Step = 'create the note'; Error = $null}
         }
-        1 {
-            if (-not (Test-PersonalNote $items[0])) {
-                throw [VaultFailure]::new("the vault item `"$note`" is not a personal Secure Note")
-            }
-            Assert-BwId 'list items' $items[0]['id']
-            return @{Item = $items[0]; Step = 'list items'; Error = $null}
+        default { return @{Item = (Select-KeyNote $items $note); Step = 'list items'; Error = $null} }
+    }
+}
+
+function Get-Attachments([hashtable]$Item, [string]$Step) {
+    $attachments = $Item['attachments']
+    if ($null -eq $attachments) { return }
+    if ($attachments -isnot [array]) {
+        throw [VaultFailure]::new("bw could not $Step (unexpected output)")
+    }
+    foreach ($attachment in $attachments) {
+        if ($attachment -isnot [hashtable] -or $attachment['id'] -isnot [string] -or $attachment['fileName'] -isnot [string]) {
+            throw [VaultFailure]::new("bw could not $Step (unexpected output)")
         }
-        default { throw [VaultFailure]::new("the vault has $($items.Count) items named `"$note`"") }
+        $attachment
     }
 }
 
 function Find-Attachments([hashtable]$Item, [string]$Name) {
-    $attachments = $Item['attachments']
-    if ($null -eq $attachments) { return }
-    if ($attachments -isnot [array]) {
-        throw [VaultFailure]::new('bw could not attach the file (unexpected output)')
-    }
-    foreach ($attachment in $attachments) {
-        if ($attachment -isnot [hashtable] -or $attachment['id'] -isnot [string] -or $attachment['fileName'] -isnot [string]) {
-            throw [VaultFailure]::new('bw could not attach the file (unexpected output)')
-        }
-        if ([string]::Equals($attachment['fileName'], $Name, [StringComparison]::Ordinal)) { $attachment }
-    }
+    Get-Attachments $Item 'attach the file' |
+        Where-Object { [string]::Equals($_['fileName'], $Name, [StringComparison]::Ordinal) }
 }
 
-function Confirm-Attachment([IO.FileInfo]$File, [string]$ItemId, [string]$AttachmentId) {
-    $download = Join-Path $work.FullName $File.Name
+# Downloads the one attachment of $Attachments, all named $Name, runs $Use with the path of the download and removes it.
+function Use-Attachment([object[]]$Attachments, [string]$Name, [string]$ItemId, [string]$Step, [scriptblock]$Use) {
+    if ($Attachments.Count -gt 1) {
+        throw [VaultFailure]::new("the note has $($Attachments.Count) attachments named $Name")
+    }
+    Assert-BwId $Step $Attachments[0]['id']
+    $download = Join-Path $work.FullName $Name
     try {
-        $null = Invoke-Bw "download the vault's copy" @('get', 'attachment', $AttachmentId, '--itemid', $ItemId, '--output', $download)
+        $null = Invoke-Bw "download the vault's copy" @('get', 'attachment', $Attachments[0]['id'], '--itemid', $ItemId, '--output', $download)
         if (-not [IO.File]::Exists($download)) {
             throw [VaultFailure]::new("bw could not download the vault's copy (unexpected output)")
         }
+        & $Use $download
+    } finally {
+        Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Confirm-Attachment([object[]]$Attachments, [IO.FileInfo]$File, [string]$ItemId, [string]$Step) {
+    Use-Attachment $Attachments $File.Name $ItemId $Step {
+        param([string]$Download)
         try {
             $same = (Get-FileHash -LiteralPath $File.FullName -Algorithm SHA256).Hash -ceq
-                (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash
+                (Get-FileHash -LiteralPath $Download -Algorithm SHA256).Hash
         } catch {
             throw [VaultFailure]::new("could not compare the vault's copy with this file")
         }
         if (-not $same) {
             throw [VaultFailure]::new("the vault's copy differs from this file: delete that attachment in the vault, then run this again")
         }
-    } finally {
-        Remove-Item -LiteralPath $download -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -293,11 +314,7 @@ function Save-Key([IO.FileInfo]$File, [hashtable]$NoteState) {
             }
             $status = 'saved'
         }
-        if ($attachments.Count -gt 1) {
-            throw [VaultFailure]::new("the note has $($attachments.Count) attachments named $($File.Name)")
-        }
-        Assert-BwId $NoteState.Step $attachments[0]['id']
-        Confirm-Attachment $File $NoteState.Item['id'] $attachments[0]['id']
+        Confirm-Attachment $attachments $File $NoteState.Item['id'] $NoteState.Step
         [Console]::Out.WriteLine("$($File.Name): $status")
         return $true
     } catch [VaultFailure] {
@@ -306,7 +323,103 @@ function Save-Key([IO.FileInfo]$File, [hashtable]$NoteState) {
     }
 }
 
+# Runs $Body with a private temporary folder in $work, reports its VaultFailure and removes the folder.
+function Use-WorkFolder([scriptblock]$Body) {
+    try {
+        $work = [IO.Directory]::CreateTempSubdirectory('kedgr-vault-')
+    } catch {
+        Exit-Vault 'could not make a private temporary folder'
+    }
+    try {
+        & $Body
+    } catch [VaultFailure] {
+        Exit-Vault $_.Exception.Message
+    } finally {
+        # A scanner can hold a freshly downloaded file briefly.
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            Remove-Item -LiteralPath $work.FullName -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $work.FullName)) { break }
+            if ($attempt -lt 5) { Start-Sleep -Milliseconds 500 }
+        }
+        if (Test-Path -LiteralPath $work.FullName) {
+            Exit-Vault "could not remove the private temporary folder $($work.FullName): delete it by hand"
+        }
+    }
+}
+
+# Hands the downloaded key to kedgr key save, which checks it and never replaces a file. Returns saved or already saved.
+function Save-DownloadedKey([string]$Download) {
+    $PSNativeCommandUseErrorActionPreference = $false
+    $all = & $kedgr key save $Download --json 2>&1
+    $code = $LASTEXITCODE
+    if ($code -eq 0) {
+        $answer = ConvertFrom-KedgrJson (@($all | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] }) -join "`n")
+        if ($answer['Ok'] -and $answer['Data'] -is [hashtable] -and $answer['Data']['status'] -is [string]) {
+            if (Test-Token $answer['Data']['status'] 'saved') { return 'saved' }
+            if (Test-Token $answer['Data']['status'] 'already_saved') { return 'already saved' }
+        }
+    }
+    if ($code -eq 1) {
+        # The refusal is the last line: a warning can come before it.
+        $reason = @($all | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_" }) |
+            Select-Object -Last 1
+        $reason = "$reason" -replace '[\x00-\x1f\x7f]', ''
+        if ($reason.Length -ne 0) { throw [VaultFailure]::new($reason) }
+    }
+    if ($code -eq 2) { Exit-Vault 'this kedgr has no key save: update it with kedgr update' }
+    throw [VaultFailure]::new("kedgr key save failed (exit $code)")
+}
+
+# Saves the vault's key copies of the selected environments on this machine. It only reads the vault.
+function Invoke-KeysGet([string]$Project, [string]$Environment) {
+    $kedgrCommand = Get-Command kedgr -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($null -eq $kedgrCommand) { Exit-Vault 'kedgr is not on PATH: install the Kedgr CLI' }
+    $kedgr = $kedgrCommand.Path
+    Use-WorkFolder {
+        Require-Unlocked
+        $items = ConvertFrom-BwJson 'list items' (Invoke-Bw 'list items' @('list', 'items', '--search', 'kedgr')) 'items'
+        # The items named like a selected key note, by that name, and the note's name of each key file.
+        $notes = [Collections.Generic.Dictionary[string,Collections.Generic.List[object]]]::new([StringComparer]::Ordinal)
+        $files = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+        foreach ($item in $items) {
+            $note = $item['name']
+            if ($note -cnotmatch '^kedgr ([a-z0-9][a-z0-9_-]{0,62})/([a-z0-9][a-z0-9-]{0,62}) key\z') { continue }
+            $prefix = "kedgr.$($Matches[1]).$($Matches[2])."
+            if (($Project -ne '' -and $Project -cne $Matches[1]) -or ($Environment -ne '' -and $Environment -cne $Matches[2])) { continue }
+            if (-not $notes.ContainsKey($note)) { $notes[$note] = [Collections.Generic.List[object]]::new() }
+            $notes[$note].Add($item)
+            foreach ($attachment in (Get-Attachments $item 'list items')) {
+                if ($attachment['fileName'] -cmatch "^$([regex]::Escape($prefix))[0-9a-f]{16}\.key\z") {
+                    $files[$attachment['fileName']] = $note
+                }
+            }
+        }
+        if ($files.Count -eq 0) {
+            Exit-Vault 'the vault has no key copies for this selection: an archived note must be unarchived first'
+        }
+        [string[]]$names = @($files.Keys)
+        [Array]::Sort($names, [StringComparer]::Ordinal)
+        $exitCode = 0
+        foreach ($name in $names) {
+            try {
+                $item = Select-KeyNote $notes[$files[$name]].ToArray() $files[$name]
+                $status = Use-Attachment @(Find-Attachments $item $name) $name $item['id'] 'list items' ${function:Save-DownloadedKey}
+                [Console]::Out.WriteLine("${name}: $status")
+            } catch [VaultFailure] {
+                [Console]::Out.WriteLine("${name}: not saved: $($_.Exception.Message)")
+                $exitCode = 1
+            }
+        }
+        exit $exitCode
+    }
+}
+
 function Invoke-Keys([string[]]$Rest) {
+    $command = 'keys'
+    if ($Rest.Count -gt 0 -and (Test-Token $Rest[0] 'get')) {
+        $command = 'keys get'
+        $Rest = @($Rest | Select-Object -Skip 1)
+    }
     $project = ''
     $environment = ''
     $folder = ''
@@ -317,6 +430,7 @@ function Invoke-Keys([string[]]$Rest) {
             [Console]::Out.WriteLine($usage)
             exit 0
         }
+        if ($command -ceq 'keys get' -and $flag -cin '--folder', '--no-folder') { Exit-Usage 'unknown argument for keys get' }
         if ($flag -cin '--project', '-e', '--folder') {
             $i++
             if ($i -ge $Rest.Count -or $Rest[$i] -cin '', '--project', '-e', '--folder', '--no-folder', '-h', '--help', '--') {
@@ -344,12 +458,13 @@ function Invoke-Keys([string[]]$Rest) {
                 if ($folder -ne '') { Exit-Usage '--folder and --no-folder cannot be combined' }
                 $noFolder = $true
             }
-            default { Exit-Usage 'unknown argument for keys' }
+            default { Exit-Usage "unknown argument for $command" }
         }
     }
     $bwCommand = Get-Command bw -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $bwCommand) { Exit-Vault 'bw is not on PATH: install the Bitwarden CLI' }
     $bw = $bwCommand.Path
+    if ($command -ceq 'keys get') { Invoke-KeysGet $project $environment }
     $homeDir = if ($IsWindows) { $env:USERPROFILE } else { $env:HOME }
     if ([string]::IsNullOrEmpty($homeDir)) { Exit-Vault 'no home folder' }
     $keyDir = Join-Path $homeDir '.kedgr' 'keys'
@@ -368,12 +483,7 @@ function Invoke-Keys([string[]]$Rest) {
     if ($keys.Count -eq 0) { Exit-Vault "no key copies to save in $keyDir" }
     [string[]]$names = @($keys.Keys)
     [Array]::Sort($names, [StringComparer]::Ordinal)
-    try {
-        $work = [IO.Directory]::CreateTempSubdirectory('kedgr-vault-')
-    } catch {
-        Exit-Vault 'could not make a private temporary folder'
-    }
-    try {
+    Use-WorkFolder {
         Require-Unlocked
         if ($folder -eq '') { $folder = 'Kedgr' }
         $folderState = @{Resolved = $false; Id = $null; Error = $null}
@@ -399,18 +509,6 @@ function Invoke-Keys([string[]]$Rest) {
             if (-not (Save-Key $file $noteState)) { $exitCode = 1 }
         }
         exit $exitCode
-    } catch [VaultFailure] {
-        Exit-Vault $_.Exception.Message
-    } finally {
-        # A scanner can hold a freshly downloaded file briefly.
-        for ($attempt = 1; $attempt -le 5; $attempt++) {
-            Remove-Item -LiteralPath $work.FullName -Recurse -Force -ErrorAction SilentlyContinue
-            if (-not (Test-Path -LiteralPath $work.FullName)) { break }
-            if ($attempt -lt 5) { Start-Sleep -Milliseconds 500 }
-        }
-        if (Test-Path -LiteralPath $work.FullName) {
-            Exit-Vault "could not remove the private temporary folder $($work.FullName): delete it by hand"
-        }
     }
 }
 

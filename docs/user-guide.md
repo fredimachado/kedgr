@@ -544,7 +544,7 @@ These requirements cover every command of the scripts, including the `secret` co
 
 - Log in with the Bitwarden CLI (`bw`), unlock your vault, and set `BW_SESSION`.
 - Use PowerShell 7.4 or later, or use sh with `jq` 1.6 or later. For `secret new`, the sh script also needs `base64`: it hands the value to `jq` as base64, because `jq` 1.6 corrupts multi-byte characters in long raw input.
-- The `secret` commands also need the Kedgr CLI, `kedgr`, on `PATH`.
+- `keys get` and the `secret` commands also need the Kedgr CLI, `kedgr`, on `PATH`. `keys get` needs one that has `kedgr key save`.
 - With Vaultwarden, use `bw` 2026.8.0. Versions 2026.9.0 and later fail with `KeyIdBackfillError` against servers that lack the user key ID endpoint. See [Vaultwarden issue #7750](https://github.com/dani-garcia/vaultwarden/issues/7750).
 - On bitwarden.com, attachments need Premium or membership in a paid organization. See [Bitwarden file attachments](https://bitwarden.com/help/attachments/).
 
@@ -563,6 +563,7 @@ On Windows, run `pwsh -File .\kedgr-vault.ps1 keys`. If Windows blocks the downl
 
 ```text
 usage: kedgr-vault keys [--project PROJECT] [-e ENV] [--folder NAME | --no-folder]
+     kedgr-vault keys get [--project PROJECT] [-e ENV]
      kedgr-vault secret new NAME -e ENV [--paste | [--format hex|alnum] [--bytes N]] [--registry HOST] [--replace] [--folder NAME | --no-folder]
      kedgr-vault secret from-vault NAME -e ENV [--registry HOST]
 ```
@@ -644,6 +645,34 @@ After a rotation, the script saves the new key and verifies the old copy.
 kedgr.todo.prod.3f2a9c01e4b7d210.key: saved
 kedgr.todo.prod.91c0aa11bb22cc33.key: already saved
 ```
+
+##### Get the keys back on another machine
+
+`keys get` brings the key copies from the vault back to `~/.kedgr/keys`, for example on a new computer. Run `sh kedgr-vault.sh keys get`, or `pwsh -File .\kedgr-vault.ps1 keys get` on Windows. `--project` and `-e` select keys as they do for `keys`; the folder options do not apply. It gets every key in the notes, also the ones from before a rotation.
+
+<!-- kedgr-vault-output: keys-get -->
+```text
+kedgr.todo.prod.3f2a9c01e4b7d210.key: saved
+kedgr.todo.prod.91c0aa11bb22cc33.key: saved
+```
+
+It looks in each active personal Secure Note named `kedgr <project>/<env> key` and takes the attachments that are named like a key of that environment. It ignores other items and attachments. It only reads the vault.
+
+The script hands each download to [`kedgr key save`](#rotate-the-encryption-key), which checks that the key is the one in the file name and never replaces a file. The lines and exit codes are those of `keys`; `already saved` means that this machine has the same private copy. These errors are added to the ones above.
+
+```text
+kedgr-vault: kedgr is not on PATH: install the Kedgr CLI
+kedgr-vault: this kedgr has no key save: update it with kedgr update
+kedgr-vault: the vault has no key copies for this selection: an archived note must be unarchived first
+FILE: not saved: PATH is there and is not this key
+FILE: not saved: PATH is there and is not a private file of yours
+FILE: not saved: PATH is not a private folder of yours
+FILE: not saved: PATH holds key ID, not key ID of its name
+FILE: not saved: PATH is not a usable key file: key must contain exactly 32 bytes
+FILE: not saved: kedgr key save failed (exit N)
+```
+
+The script repairs nothing. If a file or folder is not private, or a different file is there, move it aside yourself, then run the script again.
 
 #### Setup is safe to run again
 
@@ -4449,7 +4478,7 @@ The order:
 
 1. **Provision** a new server with the same private address (or a new one, and change `--listen` and the CLI configuration). Kedgr does not do this part: the server, its users, its firewall and its VPN are yours.
 
-2. **Restore the agent's state.** It needs neither an agent nor the old server. Put the Kedgr binary and your saved key (`kedgr.todo.prod.91c0aa11bb22cc33.key`, from `~/.kedgr/keys` in step 1) on the new server, find a snapshot (`todo/prod/berthy-state/<time>.db` in the bucket), and run the commands below as root. The key must belong to the user who runs `state-restore` (root here); otherwise it stops with `key file must belong to the user running this command (uid 0); it belongs to uid <owner>`. If your own machine has no copy in `~/.kedgr/keys`, download the one you keep elsewhere and run `kedgr key save FILE` first.
+2. **Restore the agent's state.** It needs neither an agent nor the old server. Put the Kedgr binary and your saved key (`kedgr.todo.prod.91c0aa11bb22cc33.key`, from `~/.kedgr/keys` in step 1) on the new server, find a snapshot (`todo/prod/berthy-state/<time>.db` in the bucket), and run the commands below as root. The key must belong to the user who runs `state-restore` (root here); otherwise it stops with `key file must belong to the user running this command (uid 0); it belongs to uid <owner>`. If your own machine has no copy in `~/.kedgr/keys`, get it first: run [`kedgr-vault keys get`](#get-the-keys-back-on-another-machine) if you keep it in a Bitwarden vault, or download the copy you keep elsewhere and run `kedgr key save FILE`.
 
    ```bash
    install -d -m 0700 /var/lib/kedgr
