@@ -70,8 +70,8 @@ func loggedCloudflare(t *testing.T, token string, zones ...string) (*cftest.Fake
 	return fake, log, &cloudflare.Client{BaseURL: server.URL + "/client/v4", Token: token}
 }
 
-// seedAccess creates a one-time PIN provider, a reusable policy and an application, so the check has items to read in full.
-func seedAccess(t *testing.T, cf *cloudflare.Client) (policy, app string) {
+// seedAccess creates a one-time PIN provider, a reusable policy and an application, so the check's lists have items.
+func seedAccess(t *testing.T, cf *cloudflare.Client) {
 	t.Helper()
 	ctx := context.Background()
 	idp, err := cf.CreateOneTimePIN(ctx, "acct")
@@ -82,12 +82,11 @@ func seedAccess(t *testing.T, cf *cloudflare.Client) (policy, app string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := cf.CreateAccessApp(ctx, "acct", cloudflare.AccessAppSpec{Name: "seed", Type: "self_hosted", Destinations: []cloudflare.AccessDestination{{Type: "public", URI: "seed.example.com"}},
+	_, err = cf.CreateAccessApp(ctx, "acct", cloudflare.AccessAppSpec{Name: "seed", Type: "self_hosted", Destinations: []cloudflare.AccessDestination{{Type: "public", URI: "seed.example.com"}},
 		AllowedIDPs: []string{idp.ID}, AutoRedirectToIdentity: true, SessionDuration: "168h", Policies: []cloudflare.AccessPolicyLink{{ID: p.ID, Precedence: 1}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return p.ID, a.ID
 }
 
 // zoneAdvice limits DNS to zones without narrowing the account permissions: a policy has one resource scope.
@@ -181,8 +180,11 @@ func TestAccessSecretPreflightReadsOnly(t *testing.T) {
 	for _, dns := range []bool{true, false} {
 		manifestText := map[bool]string{true: accessKedgrYML, false: accessKedgrYMLWithoutDNS}[dns]
 		t.Run(map[bool]string{true: "DNS on", false: "DNS off"}[dns], func(t *testing.T) {
-			_, log, cf := loggedCloudflare(t, "right-token", "example.com")
-			policy, app := seedAccess(t, cf)
+			fake, log, cf := loggedCloudflare(t, "right-token", "example.com")
+			seedAccess(t, cf)
+			// Reading a permission needs no detail, not even of an item whose list entry lacks fields.
+			fake.OmitFromLists("apps", "destinations", "policies")
+			fake.OmitFromLists("policies", "name")
 			log.reset()
 			var bodies []string
 			server := recordingAgent(&bodies)
@@ -195,10 +197,9 @@ func TestAccessSecretPreflightReadsOnly(t *testing.T) {
 				t.Errorf("stderr %q lacks the Access check", errout)
 			}
 			seen := log.all()
-			for _, want := range append(accessGets, "GET /accounts/acct/access/policies/"+policy, "GET /accounts/acct/access/apps/"+app) {
-				if !slices.Contains(seen, want) {
-					t.Errorf("the check did not ask %s: %q", want, seen)
-				}
+			access := slices.DeleteFunc(slices.Clone(seen), func(req string) bool { return !strings.Contains(req, "/access/") })
+			if !slices.Equal(access, accessGets) {
+				t.Errorf("Access requests %q, want one per permission family's list: %q", access, accessGets)
 			}
 			for _, req := range seen {
 				if !strings.HasPrefix(req, "GET ") {

@@ -339,7 +339,8 @@ func TestAccessPreparationFailurePublishesNothing(t *testing.T) {
 	bothProtected := func(t *testing.T, policies, session string) manifest.Manifest {
 		return manifestOf(t, policies, session, imageApp("api", "family", "api.example.com"), imageApp("web", "family", "web.example.com"))
 	}
-	// seedOther puts an unrelated login method, policy and application in the account, so their details are read.
+	// seedOther puts a login method, policy and application Kedgr did not create in the account. Their details are read when
+	// host is one of the manifest's.
 	seedOther := func(t *testing.T, f *ingressFixture, session string, host string) {
 		idp, err := f.api.CreateOneTimePIN(ctx, ingressAccount)
 		if err != nil {
@@ -370,7 +371,7 @@ func TestAccessPreparationFailurePublishesNothing(t *testing.T) {
 		{"login method creation", nil, func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, false, "POST", "identity_providers", 500, errAccessUpdate, []string{"injected_failure"}},
 		{"login method creation refused", nil, func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, false, "POST", "identity_providers", 403, errAccessOrganizationsPermission, []string{"injected_failure"}},
 		{"policy list", nil, func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, false, "GET", "policies", 500, errAccessUnavailable, []string{"injected_failure"}},
-		{"policy detail", func(t *testing.T, f *ingressFixture) { seedOther(t, f, "168h", "other.example.com") },
+		{"policy detail", func(t *testing.T, f *ingressFixture) { seedOther(t, f, "168h", "api.example.com") },
 			func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, false, "GET", "policies/", 500, errAccessUnavailable, []string{"injected_failure"}},
 		{"policy creation", nil, func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, false, "POST", "policies", 500, errAccessUpdate, []string{"idp_create", "injected_failure"}},
 		{"policy creation refused", nil, func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, false, "POST", "policies", 403, errAccessAppsPermission, []string{"idp_create", "injected_failure"}},
@@ -378,7 +379,7 @@ func TestAccessPreparationFailurePublishesNothing(t *testing.T) {
 			f.applyIngress("protect-api", manifestOf(t, ab, "", imageApp("api", "family", "api.example.com"), imageApp("web", "", "web.example.com")))
 		}, func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, false, "PUT", "policies/", 500, errAccessUpdate, []string{"injected_failure"}},
 		{"application list", nil, func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, false, "GET", "apps", 500, errAccessUnavailable, []string{"injected_failure"}},
-		{"application detail", func(t *testing.T, f *ingressFixture) { seedOther(t, f, "168h", "other.example.com") },
+		{"application detail", func(t *testing.T, f *ingressFixture) { seedOther(t, f, "168h", "api.example.com") },
 			func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, false, "GET", "apps/", 500, errAccessUnavailable, []string{"injected_failure"}},
 		{"application creation", nil, func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, false, "POST", "apps", 500, errAccessUpdate, []string{"idp_create", "policy_create", "injected_failure"}},
 		{"second application", func(t *testing.T, f *ingressFixture) {

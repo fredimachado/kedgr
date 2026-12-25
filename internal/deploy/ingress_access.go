@@ -243,13 +243,26 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 	if s.managed.managed && !s.managed.access {
 		return accessWork{}, errManagedAccessAppsPermission
 	}
-	inv, err := s.cf.AccessInventory(ctx, s.st.AccountID)
-	if err != nil {
-		return accessWork{}, s.accessReadError(err)
-	}
-	p := &accessPlanner{s: s, id: s.c.id(), inv: inv, replace: replace, session: accessSession(s.access),
+	p := &accessPlanner{s: s, id: s.c.id(), replace: replace, session: accessSession(s.access),
 		policyRows: map[string]state.AccessPolicy{}, appRows: map[string]state.AccessApplication{}}
 	p.work.Forget = forget
+	subject := cloudflare.AccessSubject{Owner: p.id, Hostnames: sortedKeys(wanted)}
+	for _, row := range records.policies {
+		if row.AccountID == s.st.AccountID {
+			p.policyRows[row.Name] = row
+			subject.PolicyIDs = append(subject.PolicyIDs, row.PolicyID)
+		}
+	}
+	for _, row := range records.apps {
+		if row.AccountID == s.st.AccountID {
+			p.appRows[row.Hostname] = row
+			subject.AppIDs = append(subject.AppIDs, row.AppID)
+			subject.Hostnames = append(subject.Hostnames, row.Hostname)
+		}
+	}
+	if p.inv, err = s.cf.AccessInventory(ctx, s.st.AccountID, subject); err != nil {
+		return accessWork{}, s.accessReadError(err)
+	}
 	if s.rollback {
 		// The session is environment-wide, so a rollback keeps the applied one rather than its release's (D7).
 		if p.session = s.st.AccessSession; p.session == "" {
@@ -260,18 +273,8 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 			p.session = accessSession(current)
 		}
 	}
-	if p.work.TeamName, err = inv.Organization.TeamName(); err != nil {
+	if p.work.TeamName, err = p.inv.Organization.TeamName(); err != nil {
 		return accessWork{}, errAccessUnavailable
-	}
-	for _, row := range records.policies {
-		if row.AccountID == s.st.AccountID {
-			p.policyRows[row.Name] = row
-		}
-	}
-	for _, row := range records.apps {
-		if row.AccountID == s.st.AccountID {
-			p.appRows[row.Hostname] = row
-		}
 	}
 	byPolicy := map[string][]RouteWant{}
 	for _, w := range sortedWants(wants) {
@@ -528,12 +531,12 @@ func (p *accessPlanner) onlyOwnUsers(id string) bool {
 	for _, row := range p.appRows {
 		recorded[row.AppID] = row
 	}
-	for _, a := range p.inv.Apps {
-		if !usesPolicy(a, id) {
+	for _, a := range p.inv.Users {
+		if !a.UsesPolicy(id) {
 			continue
 		}
 		if row, ok := recorded[a.ID]; ok {
-			if !p.stillOurs(row, &a) {
+			if !p.stillOurs(row, a) {
 				return false
 			}
 			continue
@@ -548,8 +551,8 @@ func (p *accessPlanner) onlyOwnUsers(id string) bool {
 // stillOurs reports whether live is still the application row records: the recorded ID, carrying exactly this
 // environment's mark for the hostname when Kedgr created or took it over, and no Kedgr mark or that exact mark when Kedgr
 // adopted it. Another environment may have marked it since (D1); then it is never trusted by its recorded ID.
-func (p *accessPlanner) stillOurs(row state.AccessApplication, live *cloudflare.AccessApp) bool {
-	if live == nil || live.ID != row.AppID {
+func (p *accessPlanner) stillOurs(row state.AccessApplication, live cloudflare.AccessAppUse) bool {
+	if live.ID != row.AppID {
 		return false
 	}
 	if row.Created {
@@ -572,17 +575,11 @@ func (p *accessPlanner) notOurs(row state.AccessApplication, live cloudflare.Acc
 	return subject + " was adopted and now carries a Kedgr name"
 }
 
-func usesPolicy(a cloudflare.AccessApp, id string) bool {
-	return slices.ContainsFunc(a.Policies, func(l cloudflare.AccessPolicyLink) bool { return l.ID == id })
-}
-
-// claims returns the live applications that protect hostname, by destination or by the older domain fields, a path
-// below it included.
+// claims returns the live applications that claim hostname, which must be one of the subject's.
 func (p *accessPlanner) claims(hostname string) []cloudflare.AccessApp {
-	covers := func(uri string) bool { return uri == hostname || strings.HasPrefix(uri, hostname+"/") }
 	var out []cloudflare.AccessApp
 	for _, a := range p.inv.Apps {
-		if slices.ContainsFunc(a.Destinations, func(d cloudflare.AccessDestination) bool { return covers(d.URI) }) || covers(a.Domain) || slices.ContainsFunc(a.SelfHostedDomains, covers) {
+		if a.Use().Claims(hostname) {
 			out = append(out, a)
 		}
 	}
@@ -647,7 +644,7 @@ func (p *accessPlanner) app(w RouteWant, policy accessPolicyStep) {
 		step.Previous = &row
 		if step.Live = p.liveApp(row.AppID); step.Live != nil {
 			switch {
-			case !p.stillOurs(row, step.Live):
+			case !p.stillOurs(row, step.Live.Use()):
 				p.conflict(p.notOurs(row, *step.Live))
 			case row.Created || step.Live.Name == mark:
 				owned()
@@ -708,7 +705,7 @@ func (p *accessPlanner) drop(row state.AccessApplication) {
 // Kedgr adopted, one that lost the mark or carries another's, and one the complete inventory no longer has.
 func (p *accessPlanner) removal(w RouteWant, row state.AccessApplication) accessAppStep {
 	step := accessAppStep{Want: w, Action: accessRelease, Previous: &row, Live: p.liveApp(row.AppID), Policy: row.Policy, Session: row.Session}
-	if row.Created && p.stillOurs(row, step.Live) {
+	if step.Live != nil && row.Created && p.stillOurs(row, step.Live.Use()) {
 		step.Action = accessDelete
 	}
 	return step
@@ -734,8 +731,8 @@ func (p *accessPlanner) cleanup(refs map[string]bool) {
 		row := p.policyRows[name]
 		step := accessPolicyStep{Name: name, Action: accessRelease, Previous: &row, Live: p.livePolicy(row.PolicyID)}
 		if step.Live != nil && row.Created && step.Live.Name == cloudflare.AccessName(p.id, "policy", name) {
-			for _, a := range p.inv.Apps {
-				if usesPolicy(a, step.Live.ID) && !leaving[a.ID] {
+			for _, a := range p.inv.Users {
+				if a.UsesPolicy(step.Live.ID) && !leaving[a.ID] {
 					step.Attached = append(step.Attached, a.ID)
 				}
 			}
@@ -756,8 +753,8 @@ func (p *accessPlanner) attachments() {
 		if step.Action != accessUpdate || step.Live == nil {
 			continue
 		}
-		for _, a := range p.inv.Apps {
-			if usesPolicy(a, step.Live.ID) {
+		for _, a := range p.inv.Users {
+			if a.UsesPolicy(step.Live.ID) {
 				step.Attached = append(step.Attached, a.ID)
 			}
 		}
@@ -768,7 +765,7 @@ func (p *accessPlanner) attachments() {
 // revocations lists the applications whose users must log in again: every live application using a policy whose update
 // removes a member, and every existing application rebound to a policy without one of its old members.
 func (p *accessPlanner) revocations() {
-	hostOf := func(a cloudflare.AccessApp) string {
+	hostOf := func(a cloudflare.AccessAppUse) string {
 		for _, row := range p.appRows {
 			if row.AppID == a.ID {
 				return row.Hostname
@@ -782,19 +779,19 @@ func (p *accessPlanner) revocations() {
 	}
 	seen := map[string]bool{}
 	// An application both narrowed and rebound is revoked once, right after the narrowing.
-	add := func(a cloudflare.AccessApp, host, policy string) {
-		if !seen[a.ID] {
-			seen[a.ID] = true
-			p.work.Revoke = append(p.work.Revoke, accessRevocation{AppID: a.ID, Hostname: host, Policy: policy})
+	add := func(id, host, policy string) {
+		if !seen[id] {
+			seen[id] = true
+			p.work.Revoke = append(p.work.Revoke, accessRevocation{AppID: id, Hostname: host, Policy: policy})
 		}
 	}
 	for _, step := range p.work.Policies {
 		if step.Action != accessUpdate || !removedAccessMembers(step.Live.Include, step.Desired.Include) {
 			continue
 		}
-		for _, a := range p.inv.Apps {
-			if usesPolicy(a, step.Live.ID) {
-				add(a, hostOf(a), step.Name)
+		for _, a := range p.inv.Users {
+			if a.UsesPolicy(step.Live.ID) {
+				add(a.ID, hostOf(a), step.Name)
 			}
 		}
 	}
@@ -821,7 +818,7 @@ func (p *accessPlanner) revocations() {
 			}
 		}
 		if unknown || removedAccessMembers(before, next.Desired.Include) {
-			add(*app.Live, app.Want.Hostname, "")
+			add(app.Live.ID, app.Want.Hostname, "")
 		}
 	}
 	sort.SliceStable(p.work.Revoke, func(i, j int) bool {
