@@ -46,7 +46,7 @@ var Sections = []Section{
 	{Name: "peers", Title: "peers", Prefix: "peers.", Code: true},
 	{Name: "alerts", Title: "alerts", Prefix: "alerts.", Code: true},
 	{Name: "telemetry", Title: "telemetry", Prefix: "telemetry.", Code: true},
-	{Name: "ingress", Title: "ingress", Prefix: "ingress.", Code: true, Note: "Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a policy with `apps.<name>.roles.<role>.access`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service`, `port` and optional `access`. Access keys need 3.2.0-rc.2 or later. Omission of `access` means public; removing it can make a hostname public. `cloudflare.account_id` and `cloudflare.api_token_secret` are optional. Leaving either out is not in a release yet: `min_version` can name the release that ships it once it is out. See the managed-ingress guide for adoption, takeover and cleanup."},
+	{Name: "ingress", Title: "ingress", Prefix: "ingress.", Code: true, Note: "Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a policy with `apps.<name>.roles.<role>.access`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service`, `port` and optional `access`. Access keys need 3.2.0-rc.2 or later. Omission of `access` means public; removing it can make a hostname public. `cloudflare.account_id` and `cloudflare.api_token_secret` are optional. Leaving either out needs 3.4.0-rc.1 or later: set `min_version` to at least 3.4.0-rc.1. See the managed-ingress guide for adoption, takeover and cleanup."},
 }
 
 // hookKeys are the keys of a list of hook steps, which pre_deploy and post_deploy share.

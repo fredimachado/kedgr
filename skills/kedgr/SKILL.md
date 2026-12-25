@@ -466,9 +466,9 @@ and `approvals` show the account and its source (`manifest`, `credential` or
 `applied_ingress`). Without `account_id`, a typed token is checked against the
 account of applied ingress. Before a first apply it is stored unchecked, so set
 `account_id` first.
-Omitting either field is not in a release yet (v3.3.1 answers
-`invalid Cloudflare ingress`), so keep both in a manifest for released
-versions.
+Omitting either field needs a CLI and agent of v3.4.0-rc.1 or later
+(v3.3.1 answers `invalid Cloudflare ingress`). Set `min_version: 3.4.0-rc.1`,
+or keep both in a manifest for older versions.
 
 After activation, setup's Cloudflare guide uses the newly activated server,
 its authenticated setup session and the captured manifest. It does not look up

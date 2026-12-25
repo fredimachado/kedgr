@@ -2999,7 +2999,7 @@ Without `account_id`, the agent takes the account of the [managed credential](#m
 
 Set `account_id` when you enter a token by hand for a first apply, because nothing has recorded an account yet. Without it, Kedgr prints `not checked: the manifest omits ingress.cloudflare.account_id. For a first apply, set it or run kedgr cloudflare connect.` and stores the token. Once ingress is applied, Kedgr [checks](#what-kedgr-does-at-a-terminal) a typed replacement against the applied account.
 
-Leaving out either field is not in a release yet. Once it is, set [`min_version`](#the-top-of-kedgryml) to the first release that supports it. v3.3.1 refuses a manifest that omits either field: its `ingress apply` prints `invalid Cloudflare ingress`, and its `config validate` names the line and key, as in `kedgr.yml:3:3: ingress.cloudflare.account_id: invalid Cloudflare ingress`.
+Leaving out either field needs a CLI and agent of v3.4.0-rc.1 or later. Set [`min_version`](#the-top-of-kedgryml) to at least `3.4.0-rc.1`. v3.3.1 refuses a manifest that omits either field: its `ingress apply` prints `invalid Cloudflare ingress`, and its `config validate` names the line and key, as in `kedgr.yml:3:3: ingress.cloudflare.account_id: invalid Cloudflare ingress`.
 
 Store the token, then apply:
 
@@ -5487,7 +5487,7 @@ A probe has exactly one of `http`, `tcp` and `service`.
 
 #### `ingress`
 
-Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a policy with `apps.<name>.roles.<role>.access`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service`, `port` and optional `access`. Access keys need 3.2.0-rc.2 or later. Omission of `access` means public; removing it can make a hostname public. `cloudflare.account_id` and `cloudflare.api_token_secret` are optional. Leaving either out is not in a release yet: `min_version` can name the release that ships it once it is out. See the managed-ingress guide for adoption, takeover and cleanup.
+Image roles publish with `apps.<name>.roles.<role>.hostnames` and select a policy with `apps.<name>.roles.<role>.access`. Compose apps publish with `apps.<name>.hostnames`, whose entries specify `hostname`, `service`, `port` and optional `access`. Access keys need 3.2.0-rc.2 or later. Omission of `access` means public; removing it can make a hostname public. `cloudflare.account_id` and `cloudflare.api_token_secret` are optional. Leaving either out needs 3.4.0-rc.1 or later: set `min_version` to at least 3.4.0-rc.1. See the managed-ingress guide for adoption, takeover and cleanup.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
