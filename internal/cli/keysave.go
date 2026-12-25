@@ -44,7 +44,7 @@ func runKeySave(args []string, out, errout io.Writer) int {
 		case arg == "--json":
 			jsonOutput = true
 		case strings.HasPrefix(arg, "-"):
-			return refuseUsage(errout, fmt.Sprintf("%s is not a flag of key save", arg), keySaveUsage, false)
+			return refuseUsage(errout, fmt.Sprintf("%s is not a flag of key save", shownFlagName(arg)), keySaveUsage, false)
 		default:
 			files = append(files, arg)
 		}

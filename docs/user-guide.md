@@ -656,7 +656,7 @@ kedgr.todo.prod.3f2a9c01e4b7d210.key: saved
 kedgr.todo.prod.91c0aa11bb22cc33.key: saved
 ```
 
-It looks in each active personal Secure Note named `kedgr <project>/<env> key` and takes the attachments that are named like a key of that environment. It ignores other items and attachments. It only reads the vault.
+It looks in each active personal Secure Note named `kedgr <project>/<env> key` and takes the attachments that are named like a key of that environment. It ignores items with other names and other attachments. A login or an organization's note with exactly that name is not ignored: each key attached to it gets a `not saved` line, and the exit code is `1`. The same happens when two items have that name. The script only reads the vault.
 
 The script hands each download to [`kedgr key save`](#rotate-the-encryption-key), which checks that the key is the one in the file name and never replaces a file. The lines and exit codes are those of `keys`; `already saved` means that this machine has the same private copy. These errors are added to the ones above.
 
@@ -4073,7 +4073,7 @@ The rotation is refused with a conflict while an operation runs or the deploy lo
 
 `kedgr key id FILE` prints the ID of the key a file holds, and nothing else. It reads only that file, and needs no agent, manifest or configuration. On Linux and macOS it reads a file only when you own it and its mode is `0600`, as the agent does, so on the server run it as the `kedgr` user: `sudo -u kedgr kedgr key id FILE`.
 
-`kedgr key save FILE` puts a key copy you downloaded, for example from a password manager, in this machine's key folder, where setup keeps its copies. FILE must still have the name of the copy, such as `kedgr.todo.prod.91c0aa11bb22cc33.key`, and must hold the key with that ID. The command prints `saved PATH`, or `already saved PATH` when the same private copy is there. Like setup, it never replaces a file, and it refuses a key folder or a file in it that others can use. It leaves FILE where it is, so delete the download afterwards.
+`kedgr key save FILE` puts a key copy you downloaded, for example from a password manager, in this machine's key folder, where setup keeps its copies. FILE must still have the name of the copy, such as `kedgr.todo.prod.91c0aa11bb22cc33.key`, and must hold the key with that ID. The command prints `saved PATH`, or `already saved PATH` when the same private copy is there. Like setup, it never replaces a file, and it refuses a key folder or a file in it that others can use. It leaves FILE where it is. After `saved` or `already saved`, delete the separate file you downloaded, but never the file at the printed PATH: that is your saved copy.
 
 If the agent restarted after the key file was replaced or deleted, it runs, but that environment does not open. A request with the setup admin token in `agent.json` answers HTTP 503 (`environment_failed`) with `todo/prod: the key does not open this state`, or `todo/prod: cannot open state` when the file is gone. A token made with `kedgr token create` gets HTTP 401 until the environment opens again, because the agent keeps those tokens in the state. Put the key back from a copy. The ID to look for is the new one that the last completed `key rotate` printed or, without a later rotation, the last `key_id` that `kedgr doctor` showed. Keep the file that is there, if any, under another name, because it may still hold a key. Then check your copy, since a file name proves nothing about what is in the file:
 

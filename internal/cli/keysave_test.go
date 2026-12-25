@@ -273,3 +273,26 @@ func TestKeyHelpListsKeySave(t *testing.T) {
 		}
 	}
 }
+
+func TestKeySaveNeverShowsAValueAttachedToAFlag(t *testing.T) {
+	const canary = "CANARY"
+	absent := filepath.Join(t.TempDir(), "absent")
+	const usage = "\nusage: kedgr key save FILE [--json]\n"
+	for _, flag := range []string{"--session", "--session=" + canary, "--session " + canary, "--session\t" + canary} {
+		for _, tc := range []struct {
+			args    []string
+			refusal string
+		}{
+			{[]string{"key", "save", absent, flag}, "--session is not a flag of key save" + usage},
+			{[]string{"key", "save", absent, flag, "--help"}, "unknown flag --session" + usage},
+		} {
+			code, out, errs := runCLI(tc.args...)
+			if strings.Contains(out+errs, canary) {
+				t.Errorf("%q shows the attached value: stdout %q, stderr %q", tc.args[3:], out, errs)
+			}
+			if code != 2 || out != "" || errs != tc.refusal {
+				t.Errorf("%q: exit %d, stdout %q, stderr %q, want exit 2 and %q", tc.args[3:], code, out, errs, tc.refusal)
+			}
+		}
+	}
+}
