@@ -81,7 +81,7 @@ flowchart LR
   public --> ingress
 ```
 
-The agent is the only component clients talk to. It drives Docker and reaches the registry, object storage and Telegram itself; public traffic enters only through the ingress app.
+Clients reach the managed servers through the agent. It drives Docker and reaches the registry, object storage and Telegram itself; public traffic enters only through the ingress app.
 
 The exceptions are `kedgr setup`, which reaches a server over SSH to install the agent, because there is no agent to talk to yet, `kedgr migrate`, which uses SSH to prepare the new server of a move and to clean up the old one, and `kedgr server drain`, `activate` and `remove`, which use SSH to the agent's server. See Server setup.
 

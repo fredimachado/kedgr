@@ -35,8 +35,9 @@ var guideTables = []guideTable{
 
 var (
 	codeSpan    = regexp.MustCompile("`([^`]*)`")
-	flagToken   = regexp.MustCompile(`\B--?[a-z][a-z-]*`)
+	flagToken   = regexp.MustCompile(`\B--?[A-Za-z0-9][\w-]*`)
 	commandWord = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
+	separator   = regexp.MustCompile(`^\|[ |:-]*-[ |:-]*$`) // the line under a table's header
 )
 
 // commandName splits a command line into the words that name the command, and says whether anything follows them.
@@ -105,16 +106,18 @@ func commandTableDifferences(guide string, forms map[string]map[string]bool) []s
 		if start < 0 {
 			continue // Every command of the table is reported as missing.
 		}
-		command, flags := -1, -1
+		header, columns, command, flags := 0, 0, -1, -1
 		for i := start + 1; i < len(lines) && !strings.HasPrefix(lines[i], "#"); i++ {
-			if !strings.HasPrefix(lines[i], "|") {
+			if !strings.HasPrefix(lines[i], "|") || (i == header+1 && separator.MatchString(lines[i])) {
 				continue
 			}
-			cells := strings.Split(strings.ReplaceAll(lines[i], `\|`, "\x00"), "|")[1:]
+			row := strings.TrimSpace(strings.ReplaceAll(lines[i], `\|`, "\x00"))
+			cells := strings.Split(strings.TrimSuffix(row[1:], "|"), "|")
 			for j := range cells {
 				cells[j] = strings.TrimSpace(strings.ReplaceAll(cells[j], "\x00", "|"))
 			}
 			if command < 0 {
+				header, columns = i, len(cells)
 				command, flags = slices.Index(cells, "Command"), slices.Index(cells, table.flagsColumn)
 				if command < 0 || flags < 0 {
 					differences = append(differences, fmt.Sprintf("%d: the table needs the columns Command and %s", i+1, table.flagsColumn))
@@ -122,7 +125,15 @@ func commandTableDifferences(guide string, forms map[string]map[string]bool) []s
 				}
 				continue
 			}
+			if len(cells) < columns {
+				differences = append(differences, fmt.Sprintf("%d: the row has fewer cells than the header", i+1))
+				continue
+			}
 			found, unknown := rowForms(cells[command], byName)
+			if len(found)+len(unknown) == 0 {
+				differences = append(differences, fmt.Sprintf("%d: the row names no command", i+1))
+				continue
+			}
 			for _, name := range unknown {
 				differences = append(differences, fmt.Sprintf("%d: unknown form %s", i+1, name))
 			}
@@ -214,6 +225,14 @@ func TestCommandTableDifferences(t *testing.T) {
 			[]string{"8: lock status: foreign flag --json", "7: prune: missing flag --dry-run"}},
 		{"no prose for the table", local, []string{"| `ui` | |"}, map[string]flags{"ui": {"-e": true}},
 			[]string{"7: ui: missing flag -e"}},
+		{"digit in a flag", local, []string{"| `ps` | `--json2` |"}, map[string]flags{"ps": {"--json": false}},
+			[]string{"7: ps: foreign flag --json2", "7: ps: missing flag --json"}},
+		{"capital flag", local, []string{"| `ps` | `-V` |"}, map[string]flags{"ps": {}},
+			[]string{"7: ps: foreign flag -V"}},
+		{"row without a command", local, []string{"| `ps` | |", "| obsolete | `--bogus` |"}, map[string]flags{"ps": {}},
+			[]string{"8: the row names no command"}},
+		{"too few cells", local, []string{"| `ps`"}, map[string]flags{"ps": {}},
+			[]string{"7: the row has fewer cells than the header", "1: missing form ps"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			column := guideTables[slices.IndexFunc(guideTables, func(table guideTable) bool { return table.heading == tc.heading })].flagsColumn
