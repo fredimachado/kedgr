@@ -544,7 +544,7 @@ These requirements cover every command of the scripts, including the `secret` co
 
 - Log in with the Bitwarden CLI (`bw`), unlock your vault, and set `BW_SESSION`.
 - Use PowerShell 7.4 or later, or use sh with `jq` 1.6 or later. For `secret new`, the sh script also needs `base64`: it hands the value to `jq` as base64, because `jq` 1.6 corrupts multi-byte characters in long raw input.
-- The `secret` commands also need the Kedgr CLI, `kedgr`, on `PATH`.
+- `keys get` and the `secret` commands also need the Kedgr CLI, `kedgr`, on `PATH`. `keys get` needs one that has `kedgr key save`.
 - With Vaultwarden, use `bw` 2026.8.0. Versions 2026.9.0 and later fail with `KeyIdBackfillError` against servers that lack the user key ID endpoint. See [Vaultwarden issue #7750](https://github.com/dani-garcia/vaultwarden/issues/7750).
 - On bitwarden.com, attachments need Premium or membership in a paid organization. See [Bitwarden file attachments](https://bitwarden.com/help/attachments/).
 
@@ -563,6 +563,7 @@ On Windows, run `pwsh -File .\kedgr-vault.ps1 keys`. If Windows blocks the downl
 
 ```text
 usage: kedgr-vault keys [--project PROJECT] [-e ENV] [--folder NAME | --no-folder]
+     kedgr-vault keys get [--project PROJECT] [-e ENV]
      kedgr-vault secret new NAME -e ENV [--paste | [--format hex|alnum] [--bytes N]] [--registry HOST] [--replace] [--folder NAME | --no-folder]
      kedgr-vault secret from-vault NAME -e ENV [--registry HOST]
 ```
@@ -644,6 +645,34 @@ After a rotation, the script saves the new key and verifies the old copy.
 kedgr.todo.prod.3f2a9c01e4b7d210.key: saved
 kedgr.todo.prod.91c0aa11bb22cc33.key: already saved
 ```
+
+##### Get the keys back on another machine
+
+`keys get` brings the key copies from the vault back to `~/.kedgr/keys`, for example on a new computer. Run `sh kedgr-vault.sh keys get`, or `pwsh -File .\kedgr-vault.ps1 keys get` on Windows. `--project` and `-e` select keys as they do for `keys`; the folder options do not apply. It gets every key in the notes, also the ones from before a rotation.
+
+<!-- kedgr-vault-output: keys-get -->
+```text
+kedgr.todo.prod.3f2a9c01e4b7d210.key: saved
+kedgr.todo.prod.91c0aa11bb22cc33.key: saved
+```
+
+It looks in each active personal Secure Note named `kedgr <project>/<env> key` and takes the attachments that are named like a key of that environment. It ignores items with other names and other attachments. A login or an organization's note with exactly that name is not ignored when it has a key of that environment attached: each such key gets a `not saved` line, and the exit code is `1`. The same happens when two items have that name and one of them has such a key. The script only reads the vault.
+
+The script hands each download to [`kedgr key save`](#rotate-the-encryption-key), which checks that the key is the one in the file name and never replaces a file. The lines and exit codes are those of `keys`; `already saved` means that this machine has the same private copy. These errors are added to the ones above.
+
+```text
+kedgr-vault: kedgr is not on PATH: install the Kedgr CLI
+kedgr-vault: this kedgr has no key save: update it with kedgr update
+kedgr-vault: the vault has no key copies for this selection: an archived note must be unarchived first
+FILE: not saved: PATH is there and is not this key
+FILE: not saved: PATH is there and is not a private file of yours
+FILE: not saved: PATH is not a private folder of yours
+FILE: not saved: PATH holds key ID, not key ID of its name
+FILE: not saved: PATH is not a usable key file: key must contain exactly 32 bytes
+FILE: not saved: kedgr key save failed (exit N)
+```
+
+The script repairs nothing. If a file or folder is not private, or a different file is there, move it aside yourself, then run the script again.
 
 #### Setup is safe to run again
 
@@ -1220,7 +1249,7 @@ aliases:
 - The words are separated by spaces. Quotes are not interpreted, so a value with a quote is refused.
 - An alias cannot select a target through `--context`. Words after `--` in an expanded alias reach the remote command unchanged, including literal `--context` text.
 - `-e` and `--config` cannot be in an alias. You give the environment on the command line or with `$KEDGR_ENV`.
-- An alias cannot take the name of a built-in command, such as `deploy`, `ps` or `update`. Its first word must be a command that talks to the agent, not another alias, `mcp`, `ui` or `setup`, and it cannot stand for `key id`, which reads a file on your machine. If a manifest already has an alias named `update`, `kedgr update` runs the built-in command instead, and every alias in that manifest is refused with `alias update shadows the built-in command update` until that alias is renamed. A built-in command that runs where the manifest has an alias of its name says so on stderr, `warning: the built-in command update hides the manifest's alias update: rename the alias`, and keeps its own output and exit code; `agent`, `node` and `mcp`, which programs run, don't warn. `--context` does not choose the manifest of that warning: it is the one of `--manifest-dir` or the directory you run from, with the overlay of `-e` or `$KEDGR_ENV`.
+- An alias cannot take the name of a built-in command, such as `deploy`, `ps` or `update`. Its first word must be a command that talks to the agent, not another alias, `mcp`, `ui` or `setup`, and it cannot stand for `key id` or `key save`, which work on a file on your machine. If a manifest already has an alias named `update`, `kedgr update` runs the built-in command instead, and every alias in that manifest is refused with `alias update shadows the built-in command update` until that alias is renamed. A built-in command that runs where the manifest has an alias of its name says so on stderr, `warning: the built-in command update hides the manifest's alias update: rename the alias`, and keeps its own output and exit code; `agent`, `node` and `mcp`, which programs run, don't warn. `--context` does not choose the manifest of that warning: it is the one of `--manifest-dir` or the directory you run from, with the overlay of `-e` or `$KEDGR_ENV`.
 - `kedgr config validate` checks the aliases and names the one that is wrong. A manifest holds at most 64.
 - An overlay's alias replaces the base alias of the same name.
 
@@ -4044,6 +4073,8 @@ The rotation is refused with a conflict while an operation runs or the deploy lo
 
 `kedgr key id FILE` prints the ID of the key a file holds, and nothing else. It reads only that file, and needs no agent, manifest or configuration. On Linux and macOS it reads a file only when you own it and its mode is `0600`, as the agent does, so on the server run it as the `kedgr` user: `sudo -u kedgr kedgr key id FILE`.
 
+`kedgr key save FILE` puts a key copy you downloaded, for example from a password manager, in this machine's key folder, where setup keeps its copies. FILE must still have the name of the copy, such as `kedgr.todo.prod.91c0aa11bb22cc33.key`, and must hold the key with that ID. The command prints `saved PATH`, or `already saved PATH` when the same private copy is there. Like setup, it never replaces a file, and it refuses a key folder or a file in it that others can use. It leaves FILE where it is. After `saved` or `already saved`, delete the separate file you downloaded, but never the file at the printed PATH: that is your saved copy.
+
 If the agent restarted after the key file was replaced or deleted, it runs, but that environment does not open. A request with the setup admin token in `agent.json` answers HTTP 503 (`environment_failed`) with `todo/prod: the key does not open this state`, or `todo/prod: cannot open state` when the file is gone. A token made with `kedgr token create` gets HTTP 401 until the environment opens again, because the agent keeps those tokens in the state. Put the key back from a copy. The ID to look for is the new one that the last completed `key rotate` printed or, without a later rotation, the last `key_id` that `kedgr doctor` showed. Keep the file that is there, if any, under another name, because it may still hold a key. Then check your copy, since a file name proves nothing about what is in the file:
 
 ```bash
@@ -4447,7 +4478,7 @@ The order:
 
 1. **Provision** a new server with the same private address (or a new one, and change `--listen` and the CLI configuration). Kedgr does not do this part: the server, its users, its firewall and its VPN are yours.
 
-2. **Restore the agent's state.** It needs neither an agent nor the old server. Put the Kedgr binary and your saved key (`kedgr.todo.prod.91c0aa11bb22cc33.key`, from `~/.kedgr/keys` in step 1) on the new server, find a snapshot (`todo/prod/berthy-state/<time>.db` in the bucket), and run the commands below as root. The key must belong to the user who runs `state-restore` (root here); otherwise it stops with `key file must belong to the user running this command (uid 0); it belongs to uid <owner>`.
+2. **Restore the agent's state.** It needs neither an agent nor the old server. Put the Kedgr binary and your saved key (`kedgr.todo.prod.91c0aa11bb22cc33.key`, from `~/.kedgr/keys` in step 1) on the new server, find a snapshot (`todo/prod/berthy-state/<time>.db` in the bucket), and run the commands below as root. The key must belong to the user who runs `state-restore` (root here); otherwise it stops with `key file must belong to the user running this command (uid 0); it belongs to uid <owner>`. If your own machine has no copy in `~/.kedgr/keys`, get it first: run [`kedgr-vault keys get`](#get-the-keys-back-on-another-machine) if you keep it in a Bitwarden vault, or download the copy you keep elsewhere and run `kedgr key save FILE`.
 
    ```bash
    install -d -m 0700 /var/lib/kedgr
@@ -5218,6 +5249,7 @@ Flags that belong to one command only: `--detailed-exitcode` (`deploy`), `--reve
 | `skill print`, `skill install` | `--dir DIR` or `--user` for install | Print the version-stamped Kedgr skill or install it under `.agents/skills` by default. |
 | `agent token` | `--project`, `-e`, `--agent`, `--name`, `--scope read\|deploy\|admin`, `--config` | Make a token offline and print it once, with its digest and the object for the `tokens` list of `agent.json`, and a `context add` line for another machine. No agent, no network. To make a token on a running agent, use `token create`. |
 | `key id FILE` | none | Print the ID of the key that a key file holds, and nothing else, for example to check a copy before you [put it back](#rotate-the-encryption-key). It reads only that file. |
+| `key save FILE` | `--json` | Check a downloaded key copy and [put it in this machine's key folder](#rotate-the-encryption-key), without replacing a file there. With `--json`, stdout is an object with `status` (`saved` or `already_saved`) and `path`. |
 | `state-restore` | `--project`, `--manifest-dir`, `--endpoint`, `--bucket`, `--region`, `--object`, `--out`, `--key-file` | Rebuild the agent's state from a snapshot. `--project` may be omitted when the manifest or the bucket names one project for the snapshot's environment. Credentials from `KEDGR_S3_ACCESS_KEY` and `KEDGR_S3_SECRET_KEY`. |
 | `agent` | `--config <file>` | Run the agent (Linux only). `kedgr.service` runs this. |
 | `ui` | `-e`, `--project`, `--config` | The terminal UI. Without `-e`, opens one eligible context or offers a picker. |

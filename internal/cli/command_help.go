@@ -45,7 +45,7 @@ func hasHelpSubcommand(cmd, sub string) bool {
 			return true
 		}
 	case "key":
-		if sub == keyIDSubcommand {
+		if localKeyCommand(sub) != nil {
 			return true
 		}
 	}
@@ -140,6 +140,14 @@ func printReadHelp(out io.Writer, cmd string) {
 	}
 }
 
+// shownFlagName is the name of the flag arg, safe to print. What is attached to the name may be a secret and is left out.
+func shownFlagName(arg string) string {
+	if i := strings.IndexAny(arg, "= \t\r\n"); i >= 0 {
+		arg = arg[:i]
+	}
+	return terminalSafe(arg)
+}
+
 // manualHelp uses the same value flags as the command's parser. It only interprets help in flag position.
 func manualHelp(args []string, out, errout io.Writer, command, arguments string, flags, values []string) (int, bool) {
 	found, unknown := false, ""
@@ -161,7 +169,7 @@ func manualHelp(args []string, out, errout io.Writer, command, arguments string,
 		return 0, false
 	}
 	if unknown != "" {
-		return refuseUsage(errout, fmt.Sprintf("unknown flag %s", unknown), "usage: kedgr "+command+arguments, false), true
+		return refuseUsage(errout, fmt.Sprintf("unknown flag %s", shownFlagName(unknown)), "usage: kedgr "+command+arguments, false), true
 	}
 	printCommandHelp(out, command, command+arguments, slices.Concat(flags, values), func(name string) bool { return slices.Contains(values, name) })
 	return 0, true
@@ -405,7 +413,10 @@ func printChangeHelp(cmd string, f commandFlags, out, errout io.Writer) int {
 		return runConfigSchema([]string{"--help"}, out, errout)
 	}
 	if cmd == "key" && len(f.pos) == 0 {
-		return runKeyID([]string{"--help"}, out, errout)
+		if code := runKeyID([]string{"--help"}, out, errout); code != 0 {
+			return code
+		}
+		return runKeySave([]string{"--help"}, out, errout)
 	}
 	if cmd == "secret" && (len(f.pos) == 0 || f.pos[0] == "set") {
 		fmt.Fprintln(out, secretCloudflareHelp)

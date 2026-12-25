@@ -81,16 +81,12 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		return 0
 	}
 	if strings.HasPrefix(cmd, "-") {
-		// The name alone is shown: what is attached to it may be a secret.
-		name := cmd
-		if i := strings.IndexAny(name, "= \t\r\n"); i >= 0 {
-			name = name[:i]
-		}
-		example := "kedgr COMMAND " + terminalSafe(name)
+		name := shownFlagName(cmd)
+		example := "kedgr COMMAND " + name
 		if name == "--context" {
 			example = "kedgr ps --context PROJECT/ENVIRONMENT"
 		}
-		return refuseUsage(errout, terminalSafe(name)+" goes after the command: "+example, topLevelUsage(), false)
+		return refuseUsage(errout, name+" goes after the command: "+example, topLevelUsage(), false)
 	}
 	if !slices.Contains(builtinCommands, cmd) {
 		// An alias is expanded before any flag is checked. expandAlias returns no error only for an alias, so the expanded
@@ -123,10 +119,11 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		// Local too, and the same for every environment, so it takes no -e.
 		return runConfigSchema(args[1:], out, errout)
 	}
-	if cmd == "key" && intent == nil && len(args) > 0 && args[0] == keyIDSubcommand {
-		// Local too: it reads one file on this machine, so it takes no -e. An alias for `key` with `id` typed after it goes on
-		// to the agent commands, which refuse it.
-		return runKeyID(args[1:], out, errout)
+	if cmd == "key" && intent == nil && len(args) > 0 {
+		// Local too. An alias for `key` with `id` or `save` typed after it goes on to the agent commands, which refuse it.
+		if run := localKeyCommand(args[0]); run != nil {
+			return run(args[1:], out, errout)
+		}
 	}
 	if cmd == "probe-helper" {
 		// Not in the usage: only the overlay helper container runs it.

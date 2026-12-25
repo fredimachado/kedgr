@@ -28,6 +28,7 @@ import (
 )
 
 const usage = "usage: kedgr-vault keys [--project PROJECT] [-e ENV] [--folder NAME | --no-folder]\n" +
+	"     kedgr-vault keys get [--project PROJECT] [-e ENV]\n" +
 	"     kedgr-vault secret new NAME -e ENV [--paste | [--format hex|alnum] [--bytes N]] [--registry HOST] [--replace] [--folder NAME | --no-folder]\n" +
 	"     kedgr-vault secret from-vault NAME -e ENV [--registry HOST]\n"
 
@@ -329,9 +330,13 @@ func (e *env) run(t *testing.T, s script, args ...string) runResult {
 		}
 	}
 	if len(args) > 0 && args[0] == "keys" {
+		forbidden := []string{"edit", "delete"}
+		if len(args) > 1 && args[1] == "get" {
+			forbidden = append(forbidden, "create", "encode")
+		}
 		for _, call := range result.calls {
 			i := slices.IndexFunc(call.Args, func(arg string) bool { return arg != "--nointeraction" })
-			if call.Tool == "bw" && i >= 0 && (call.Args[i] == "edit" || call.Args[i] == "delete") {
+			if call.Tool == "bw" && i >= 0 && slices.Contains(forbidden, call.Args[i]) {
 				t.Errorf("keys called forbidden bw command %q", call.Args[i])
 			}
 		}
@@ -373,7 +378,7 @@ func TestUsageErrors(t *testing.T) {
 func TestHelp(t *testing.T) {
 	for _, s := range scripts(t) {
 		t.Run(s.name, func(t *testing.T) {
-			for _, args := range [][]string{{"--help"}, {"-h"}, {"help"}, {"keys", "--help"}} {
+			for _, args := range [][]string{{"--help"}, {"-h"}, {"help"}, {"keys", "--help"}, {"keys", "get", "--help"}, {"keys", "get", "-e", "prod", "-h"}} {
 				t.Run(strings.Join(args, "_"), func(t *testing.T) {
 					t.Parallel()
 					got := newEnv(t, fakeState{}).run(t, s, args...)
@@ -1408,6 +1413,15 @@ func TestGuideQuotesTheScriptOutput(t *testing.T) {
 			}
 			e.keyFile(t, "todo", "prod", newKeyID, randomKey(32))
 			return e.run(t, s, "keys")
+		},
+		// No key has the example IDs of the guide, so the fake kedgr answers without a check.
+		"keys-get": func(t *testing.T, s script) runResult {
+			st := fakeState{Blobs: map[string][]byte{}, Kedgr: fake.Kedgr{KeySave: &fake.KeySave{Stdout: `{"status":"saved","path":"x"}`}}}
+			todo := scope.ID{Project: "todo", Environment: "prod"}
+			for _, keyID := range []string{oldKeyID, newKeyID} {
+				attach(&st, todo, keycopy.FileName(todo, keyID), randomKey(32))
+			}
+			return newEnv(t, st).run(t, s, "keys", "get")
 		},
 		// The fake kedgr prints nothing, so the sample is the script's own line; the guide says
 		// Kedgr's output follows it.

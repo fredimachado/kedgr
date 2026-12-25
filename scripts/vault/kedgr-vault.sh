@@ -11,7 +11,7 @@ unset value pasted bw_in bw_out bw_code bw_step bw_msg encoded item_json item_co
   folder_matches folder_count env_project env_name key_status attachment_matches attachment_count download_path cmp_code failed \
   name registry note kedgr_json kedgr_code field_out nl cr \
   replace paste format bytes response read_back note_fields tty_state normalize_filter value_b64 utf8_check stored \
-  list_reason \
+  list_reason keys_command key_notes key_files save_reason \
   LC_ALL BW_CLEANEXIT BW_RESPONSE BW_RAW BW_PRETTY BW_QUIET
 LC_ALL=C
 export LC_ALL
@@ -35,6 +35,7 @@ trap 'exit 129' HUP
 
 usage() {
   printf '%s\n' 'usage: kedgr-vault keys [--project PROJECT] [-e ENV] [--folder NAME | --no-folder]' \
+    '     kedgr-vault keys get [--project PROJECT] [-e ENV]' \
     '     kedgr-vault secret new NAME -e ENV [--paste | [--format hex|alnum] [--bytes N]] [--registry HOST] [--replace] [--folder NAME | --no-folder]' \
     '     kedgr-vault secret from-vault NAME -e ENV [--registry HOST]'
 }
@@ -259,19 +260,26 @@ resolve_env_note() {
       fi
       create_note "$2" "Encryption key copies for the Kedgr environment $1. Each attachment is one key; the part of its name before .key is the key ID. Keep every attachment: backups and state snapshots need the key they were made with. To rebuild a server, download the attachment and pass it to kedgr setup with --key-file."
       ;;
-    1)
-      if ! note_eligible; then
-        note_err="the vault item \"$2\" is not a personal Secure Note"
-        return 1
-      fi
-      if ! bw_id 'list items' "$found_item" '.id'; then
-        note_err=$bw_msg
-        return 1
-      fi
-      note_json=$found_item note_id=$bw_checked_id note_step='list items'
-      ;;
-    *) note_err="the vault has $found_count items named \"$2\""; return 1 ;;
+    *) use_found_note "$2" ;;
   esac
+}
+
+# use_found_note NAME takes the item found as the key note when it is the only one named NAME and a personal Secure Note,
+# or sets note_err.
+use_found_note() {
+  if [ "$found_count" -gt 1 ]; then
+    note_err="the vault has $found_count items named \"$1\""
+    return 1
+  fi
+  if ! note_eligible; then
+    note_err="the vault item \"$1\" is not a personal Secure Note"
+    return 1
+  fi
+  if ! bw_id 'list items' "$found_item" '.id'; then
+    note_err=$bw_msg
+    return 1
+  fi
+  note_json=$found_item note_id=$bw_checked_id note_step='list items'
 }
 
 find_attachments() {
@@ -286,8 +294,13 @@ find_attachments() {
   attachment_count=$(printf '%s' "$attachment_matches" | jq 'length')
 }
 
-verify_attachment() {
-  download_path=$work/$2
+# download_attachment NAME downloads the one attachment find_attachments matched to download_path. The caller removes it.
+download_attachment() {
+  if [ "$attachment_count" -gt 1 ]; then
+    bw_msg="the note has $attachment_count attachments named $1"
+    return 1
+  fi
+  download_path=$work/$1
   bw_id "$note_step" "$attachment_matches" '.[0].id' || return 1
   if ! bw_call "download the vault's copy" get attachment "$bw_checked_id" --itemid "$note_id" --output "$download_path"; then
     rm -f "$download_path" 2>/dev/null || :
@@ -298,6 +311,10 @@ verify_attachment() {
     bw_msg="bw could not download the vault's copy (unexpected output)"
     return 1
   fi
+}
+
+verify_attachment() {
+  download_attachment "$2" || return 1
   cmp_code=0
   cmp -s "$1" "$download_path" 2>/dev/null || cmp_code=$?
   rm -f "$download_path" 2>/dev/null || :
@@ -328,10 +345,6 @@ save_attachment() {
     fi
     key_status=saved
   fi
-  if [ "$attachment_count" -gt 1 ]; then
-    bw_msg="the note has $attachment_count attachments named $2"
-    return 1
-  fi
   verify_attachment "$@"
 }
 
@@ -344,9 +357,86 @@ save_key() {
   fi
 }
 
+# list_saved_keys sets key_notes to the items named like the key note of a selected environment, and key_files to the names
+# of the keys of that environment attached to them, in ordinal order. The names hold no character the shell splits on.
+list_saved_keys() {
+  bw_call 'list items' list items --search kedgr || return 1
+  # shellcheck disable=SC2016 # jq expands its own variables.
+  bw_shape 'list items' 'select(type == "array" and all(.[]; type == "object" and
+      (.name | type) == "string" and (.id | type) == "string"))
+    | map((.name | capture("\\Akedgr (?<project>[a-z0-9][a-z0-9_-]{0,62})/(?<env>[a-z0-9][a-z0-9-]{0,62}) key\\z")) as $scope
+      | select(($project == "" or $project == $scope.project) and ($env == "" or $env == $scope.env))
+      | {item: ., prefix: "kedgr.\($scope.project).\($scope.env)."})
+    | select(all(.[].item.attachments | select(. != null); type == "array" and all(.[]; type == "object" and
+      (.fileName | type) == "string" and (.id | type) == "string")))
+    | {notes: map(.item), files: (map(.prefix as $prefix | (.item.attachments // [])[].fileName
+      | select(startswith($prefix) and (.[($prefix | length):] | test("\\A[0-9a-f]{16}\\.key\\z")))) | unique)}' \
+    --arg project "$project" --arg env "$environment" || return 1
+  key_notes=$(printf '%s' "$bw_checked" | jq -c '.notes')
+  key_files=$(printf '%s' "$bw_checked" | jq -r '.files[]')
+}
+
+# get_key NAME hands the vault's copy of one key to kedgr key save, which checks it and never replaces a file, and sets
+# key_status, or sets bw_msg.
+get_key() {
+  key_scope "$1"
+  set -- "$1" "kedgr $key_project/$key_env key"
+  # shellcheck disable=SC2016 # jq expands $name from --arg.
+  found_item=$(printf '%s' "$key_notes" | jq -c --arg name "$2" 'map(select(.name == $name))')
+  found_count=$(printf '%s' "$found_item" | jq 'length')
+  found_item=$(printf '%s' "$found_item" | jq -c '.[0]')
+  if ! use_found_note "$2"; then
+    bw_msg=$note_err
+    return 1
+  fi
+  find_attachments "$1" && download_attachment "$1" || return 1
+  kedgr_code=0
+  kedgr_json=$(kedgr key save "$download_path" --json 2>"$work/kedgr.err") || kedgr_code=$?
+  rm -f "$download_path" 2>/dev/null || :
+  bw_msg="kedgr key save failed (exit $kedgr_code)"
+  case "$kedgr_code" in
+    0)
+      key_status=$(printf '%s' "$kedgr_json" | jq -ers '
+        if length == 1 then {"saved": "saved", "already_saved": "already saved"}[.[0].status] else null end
+        | strings' 2>/dev/null) || return 1
+      ;;
+    1)
+      # The refusal is the last line: a warning can come before it.
+      save_reason=$(tail -n 1 "$work/kedgr.err" | tr -d '\000-\037\177')
+      [ -z "$save_reason" ] || bw_msg=$save_reason
+      return 1
+      ;;
+    2) die 'this kedgr has no key save: update it with kedgr update' ;;
+    *) return 1 ;;
+  esac
+}
+
+keys_get() {
+  list_saved_keys || die "$bw_msg"
+  [ -n "$key_files" ] || die 'the vault has no key copies for this selection: an archived note must be unarchived first'
+  failed=0
+  for key_file in $key_files; do
+    if get_key "$key_file"; then
+      printf '%s: %s\n' "$key_file" "$key_status"
+    else
+      printf '%s: not saved: %s\n' "$key_file" "$bw_msg"
+      failed=1
+    fi
+  done
+  exit "$failed"
+}
+
 keys_main() {
+  keys_command=keys
+  if [ "${1-}" = get ]; then
+    keys_command='keys get'
+    shift
+  fi
   project='' environment='' folder='' no_folder=false
   while [ "$#" -gt 0 ]; do
+    case "$keys_command $1" in
+      'keys get --folder'|'keys get --no-folder') usage_error 'unknown argument for keys get' ;;
+    esac
     case "$1" in
       -h|--help|help) usage; exit 0 ;;
       --project|-e|--folder)
@@ -384,11 +474,17 @@ keys_main() {
         no_folder=true
         shift
         ;;
-      *) usage_error 'unknown argument for keys' ;;
+      *) usage_error "unknown argument for $keys_command" ;;
     esac
   done
   require_bw
   require_jq
+  if [ "$keys_command" = 'keys get' ]; then
+    require_kedgr
+    make_work
+    require_unlocked
+    keys_get
+  fi
   [ -n "${HOME-}" ] || die 'no home folder'
   key_dir="${HOME%/}/.kedgr/keys"
   set --

@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
@@ -38,6 +39,20 @@ type staging struct {
 // FileName names a copy without exposing its key.
 func FileName(id scope.ID, keyID string) string {
 	return "kedgr." + id.Project + "." + id.Environment + "." + keyID + ".key"
+}
+
+// ParseFileName reads what FileName writes and refuses every other name.
+func ParseFileName(name string) (id scope.ID, keyID string, ok bool) {
+	parts := strings.Split(name, ".")
+	if len(parts) != 5 || parts[0] != "kedgr" || parts[4] != "key" {
+		return scope.ID{}, "", false
+	}
+	id, keyID = scope.ID{Project: parts[1], Environment: parts[2]}, parts[3]
+	if !scope.ValidProject(id.Project) || !scope.ValidEnvironment(id.Environment) ||
+		len(keyID) != 16 || strings.Trim(keyID, "0123456789abcdef") != "" {
+		return scope.ID{}, "", false
+	}
+	return id, keyID, true
 }
 
 // Present checks only the named copy, without reading it or creating directories.

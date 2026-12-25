@@ -298,6 +298,7 @@ func commandHelpArgs() map[string][]string {
 	}
 	commands["config "+configSchemaSubcommand] = []string{"help", "config", configSchemaSubcommand}
 	commands["key "+keyIDSubcommand] = []string{"help", "key", keyIDSubcommand}
+	commands["key "+keySaveSubcommand] = []string{"help", "key", keySaveSubcommand}
 	commands["agent "+agentTokenSubcommand] = []string{"help", "agent", agentTokenSubcommand}
 	commands["skill print"] = []string{"help", "skill", "print"}
 	commands["skill install"] = []string{"help", "skill", "install"}

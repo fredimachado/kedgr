@@ -62,6 +62,7 @@ func TestCheckAliasesRefusesWhatCannotRun(t *testing.T) {
 		{"first word is another alias", map[string]string{"a": "logs api", "b": "a api"}, "b"},
 		{"first word is unknown", map[string]string{"x": "nosuch api"}, "x"},
 		{"runs the local key id", map[string]string{"inspect": "key id ./saved.key"}, "alias inspect: its first word must be a command that talks to an agent"},
+		{"runs the local key save", map[string]string{"keep": "key save ./saved.key"}, "alias keep: its first word must be a command that talks to an agent"},
 		{"sets -e", map[string]string{"console": "exec api -e prod -- bin/console"}, "console"},
 		{"sets --config", map[string]string{"console": "exec api --config c.json -- bin/console"}, "console"},
 		{"sets --environment", map[string]string{"console": "exec --environment prod api"}, "console"},
@@ -284,7 +285,7 @@ func TestAliasRunsThroughTheAgent(t *testing.T) {
 	}
 }
 
-// TestAliasCannotReadALocalKeyFile covers both ways a manifest could reach `key id`: in the alias, or typed after one.
+// TestAliasCannotReadALocalKeyFile covers both ways a manifest could reach `key id` and `key save`: in the alias, or typed after one.
 func TestAliasCannotReadALocalKeyFile(t *testing.T) {
 	srv, requests := aliasAgent(t)
 	t.Setenv("KEDGR_CONFIG", ingressCLIConfig(t, srv.URL))
@@ -297,13 +298,15 @@ func TestAliasCannotReadALocalKeyFile(t *testing.T) {
 		t.Chdir(dir)
 		return runCLI(args...)
 	}
-	code, out, errs := run("  inspect: key id ./saved.key", "inspect")
-	if code != 1 || out != "" || errs != "alias inspect: its first word must be a command that talks to an agent\n" {
-		t.Errorf("key id in an alias: exit %d, stdout %q, stderr %q", code, out, errs)
-	}
-	code, out, errs = run("  k: key", "k", "id", "./saved.key")
-	if code != 2 || out != "" || !strings.Contains(errs, "usage: key rotate") {
-		t.Errorf("id typed after an alias for key: exit %d, stdout %q, stderr %q", code, out, errs)
+	for _, sub := range []string{"id", "save"} {
+		code, out, errs := run("  inspect: key "+sub+" ./saved.key", "inspect")
+		if code != 1 || out != "" || errs != "alias inspect: its first word must be a command that talks to an agent\n" {
+			t.Errorf("key %s in an alias: exit %d, stdout %q, stderr %q", sub, code, out, errs)
+		}
+		code, out, errs = run("  k: key", "k", sub, "./saved.key")
+		if code != 2 || out != "" || !strings.Contains(errs, "usage: key rotate") {
+			t.Errorf("%s typed after an alias for key: exit %d, stdout %q, stderr %q", sub, code, out, errs)
+		}
 	}
 	if got := requests(); len(got) != 0 {
 		t.Fatalf("requests %+v", got)

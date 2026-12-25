@@ -370,6 +370,13 @@ func TestShellUnsetsInheritedVariables(t *testing.T) {
 			}
 			return e
 		}
+		k := newSavedKey(t, shopProd)
+		e := canaryEnv()
+		st := vaultWith(k)
+		st.Canary, st.Session = canary, e.readState(t).Session
+		e.writeState(t, st)
+		checkKeysOutput(t, e.run(t, s, "keys", "get"), 0, k.file+": saved")
+
 		value := randomValue()
 		got := canaryEnv(secretsNote("note-1", hiddenField("B", value))).runSecret(t, s, "secret", "from-vault", "B", "-e", "prod")
 		checkSent(t, got, value, "secret", "set", "B", "-e", "prod", "--project", "shop")
