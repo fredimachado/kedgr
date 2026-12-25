@@ -140,6 +140,47 @@ func TestPausedReleaseWaitsForItsFailedSlot(t *testing.T) {
 	})
 }
 
+// While an update is paused, Swarm also replaces an old task that dies from the new spec, so the failed slot can run its
+// retry and that replacement.
+func TestPausedUpdateResumesWithTwoNewTasksInTheFailedSlot(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		healthy []string
+		resumes int
+		want    error
+	}{
+		{"both are healthy", []string{"done-1", "retry-2", "spare-2", "new-3"}, 1, nil},
+		{"one is not healthy", []string{"done-1", "retry-2"}, 0, errServiceHealthDeadline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				goal := replicatedRetryGoal(t, 3)
+				r := retryReader(t, goal, retryPoll{healthy: tc.healthy})
+				w := retryWatch(goal, 0, rolloutTiming{cutoff: time.Now().Add(time.Minute), drain: time.Minute})
+				resumes := 0
+				w.resume = func(context.Context, uint64) error { resumes++; return nil }
+				r.onInspect = func(context.Context, int) (bool, engine.ServiceSnapshot, error) {
+					live := r.polls[0].service
+					if resumes > 0 {
+						live.Version, live.UpdateStatus.State = retryVersion+1, "completed"
+					}
+					return true, live, nil
+				}
+				r.onTasks = func(context.Context, int) (bool, []engine.ServiceTask, error) {
+					tasks := []engine.ServiceTask{newSlot("done-1", "running", "running", 1), newSlot("retry-2", "running", "running", 2)}
+					if resumes > 0 {
+						return true, append(tasks, newSlot("new-3", "running", "running", 3)), nil
+					}
+					return true, append(tasks, newSlot("fail-2", "shutdown", "failed", 2), newSlot("spare-2", "running", "running", 2), oldSlot("old-3", 3)), nil
+				}
+				if _, err := w.wait(t.Context(), r); !errors.Is(err, tc.want) || resumes != tc.resumes {
+					t.Errorf("wait = %v after %d resumes, want %v after %d", err, resumes, tc.want, tc.resumes)
+				}
+			})
+		})
+	}
+}
+
 func TestPausedReleaseTracksSlotsAcrossPolls(t *testing.T) {
 	t.Run("replicated slots 2 and 7", func(t *testing.T) {
 		fail := newSlot("fail-7", "shutdown", "failed", 7)

@@ -80,11 +80,11 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 			// Of these updates, only the restart of a role with a Docker health check is resumed after a pause. The others must go
 			// on by themselves.
 			uc["FailureAction"] = "continue"
-			if kind == "restart" && uptime == 0 {
+			if kind == "restart" && uptime == 0 && pauseCanResume(uc) {
 				uc["FailureAction"] = "pause"
 				// serviceSpec sends the same delay and says why. Without an order, Docker stops first.
 				if uc["Order"] != manifest.StartFirst && isZeroSpecValue(uc["Delay"]) {
-					uc["Delay"] = int64(time.Second)
+					uc["Delay"] = int64(stopFirstDelay)
 				}
 			}
 		}
@@ -137,6 +137,16 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 	}
 	out, err := json.Marshal(spec)
 	return out, n, err
+}
+
+// pauseCanResume reports whether Swarm pauses an update with the update configuration uc at its first failure, and goes on
+// when the same spec is sent again. An adopted service can have other settings. With a failure ratio, Swarm does not pause
+// at the first failure. During a longer delay, the first updater still waits when the spec comes again: it ignores that
+// spec, then ends without the other slots.
+func pauseCanResume(uc map[string]any) bool {
+	delay := uc["Delay"]
+	own := json.Number(strconv.FormatInt(int64(stopFirstDelay), 10))
+	return isZeroSpecValue(uc["MaxFailureRatio"]) && (isZeroSpecValue(delay) || delay == own)
 }
 
 // labelledBy reports whether holder's Labels hold every label of owner with that value and a non-empty string

@@ -127,4 +127,4 @@
 141-start-first-retry 100
 142-stop-first-retry 244
 143-cloudflare-use-manual 120
-144-restart-keeps-old 200
+144-restart-keeps-old 260

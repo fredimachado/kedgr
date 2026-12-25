@@ -13,6 +13,9 @@ import (
 
 // errRoleHealthcheck: the role sets no health and its image has no usable HEALTHCHECK (absent, empty or NONE).
 // planRoleWork turns it into reason.RoleHealthcheck.
+// stopFirstDelay is the delay between the slots of a stop-first update that pauses at a failure.
+const stopFirstDelay = time.Second
+
 var errRoleHealthcheck = errors.New("role healthcheck required")
 
 // defaultLogOptions is the rotation Kedgr gives a role that sets no logging, when the daemon's driver accepts it.
@@ -147,7 +150,7 @@ func serviceSpec(env, project, app, role, name, operation, network, image string
 		// Swarm can start on the next slot before it handles a failure, and stop-first that stops another old task. On Docker
 		// Engine 29.7.2, with a new container that exits 0 when stopped, this happened in 7 of 12 updates without a delay
 		// between slots and in none of 12 with 1 s.
-		update["Delay"] = int64(time.Second)
+		update["Delay"] = int64(stopFirstDelay)
 	}
 	rollback := map[string]any{"Parallelism": 1, "FailureAction": "rollback", "Order": order, "MaxFailureRatio": 0, "Monitor": int64(rolloutMonitor)}
 	// Written out so the cadence is documented: a task that exits is replaced after 5 seconds, without limit. In steady

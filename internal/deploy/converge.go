@@ -85,7 +85,7 @@ func slotOf(t engine.ServiceTask, global bool) taskSlot {
 
 type taskEvidence struct {
 	ready    int
-	slots    map[taskSlot]bool // where the ready tasks are
+	slots    map[taskSlot]int // how many ready tasks each slot has
 	active   int
 	older    int
 	failures []string
@@ -401,16 +401,16 @@ func collectReadyTasks(
 	return len(slots), next
 }
 
-// readyTaskSlots evaluates TaskReady over tasks for match, collecting distinct nonzero slots for replicated services
-// and distinct nonempty node IDs for global services, probing each task ID at most once. When global is true and
+// readyTaskSlots evaluates TaskReady over tasks for match, counting the ready tasks of each nonzero slot for replicated
+// services and of each nonempty node ID for global services, probing each task ID at most once. When global is true and
 // allowedNodes is non-nil, only tasks whose node ID is present in allowedNodes count toward readiness or uptime.
 func readyTaskSlots(
 	ctx context.Context, health TaskHealthReader, tasks []engine.ServiceTask,
 	match candidate, global bool, uptime time.Duration, now time.Time,
 	allowedNodes map[string]bool,
-) (map[taskSlot]bool, time.Time) {
+) (map[taskSlot]int, time.Time) {
 	var (
-		slots     = make(map[taskSlot]bool)
+		slots     = make(map[taskSlot]int)
 		seenTasks map[string]bool
 		next      time.Time
 	)
@@ -438,7 +438,7 @@ func readyTaskSlots(
 			continue
 		}
 		if ready {
-			slots[slotOf(t, global)] = true
+			slots[slotOf(t, global)]++
 		} else if !eligible.IsZero() && (next.IsZero() || eligible.Before(next)) {
 			next = eligible
 		}
