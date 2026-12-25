@@ -23,10 +23,10 @@ var deploymentCommands = []string{"config", "versions", "promote", "deploy", "ap
 var readCommandNames = []string{"ps", "describe", "stats", "logs", "df", "doctor", "checks", "jobs", "server", "agent-info"}
 
 // localCommands are the public built-ins that never call the agent through a manifest alias: they serve, set up or print locally.
-var localCommands = []string{"help", "version", "update", "docs", "skill", "mcp", "ui", "setup", "migrate", "context", "cloudflare", "state-restore", "agent", "node"}
+var localCommands = []string{"help", "version", "update", "docs", "skill", "mcp", "ui", "setup", "migrate", "context", "cloudflare", "state-restore", "agent", "node", "completion"}
 
 // helperCommands are internal entry points. They stay in builtinCommands so aliases cannot take their names, but bare usage omits them.
-var helperCommands = []string{"probe-helper", "volume-archive", "volume-extract"}
+var helperCommands = []string{"probe-helper", "volume-archive", "volume-extract", "__complete"}
 
 // agentCommands are the commands that call the agent, and so may be the first word of an alias.
 var agentCommands = slices.Concat(deploymentCommands, readCommandNames)
@@ -49,6 +49,7 @@ var commandSummaries = map[string]string{
 	"state-restore": "Rebuild agent state from a snapshot",
 	"agent":         "Run the agent or create an offline token",
 	"node":          "Serve this server's Docker to the control agent",
+	"completion":    "Print the shell completion script",
 	"config":        "Validate or show the manifest, or print its JSON Schema",
 	"versions":      "List an image app's registry tags",
 	"promote":       "Deploy an applied release from another environment",

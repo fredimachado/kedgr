@@ -129,6 +129,7 @@ func TestAgentJSONMemberOwnership(t *testing.T) {
 		"cli/alias.go:commandSummaries:map key:backup":      1,
 		"cli/alias.go:commandSummaries:map key:checks":      1,
 		"cli/alias.go:commandSummaries:map key:cloudflare":  1,
+		"cli/alias.go:commandSummaries:map key:completion":  1,
 		"cli/alias.go:commandSummaries:map key:destroy":     1,
 		"cli/alias.go:commandSummaries:map key:diagnostics": 1,
 		"cli/alias.go:commandSummaries:map key:exec":        1,

@@ -112,6 +112,13 @@ func runIn(args []string, out, errout io.Writer, dir string, intent *aliasIntent
 		// Local: it prints the manifest reference built into this binary and needs no agent, manifest or config.
 		return runDocs(args, out, errout)
 	}
+	if cmd == "completion" {
+		return runCompletion(args, out, errout)
+	}
+	if cmd == "__complete" {
+		// Not in the usage: the completion scripts run it.
+		return runComplete(args, out)
+	}
 	if cmd == "skill" {
 		return runSkill(args, out, errout)
 	}
