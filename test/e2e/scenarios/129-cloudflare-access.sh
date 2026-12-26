@@ -1,11 +1,11 @@
 #!/bin/bash
 # Exercise the Access fixture, the guided Access token, the Access preflight and protected publication: Access objects
-# before the guarded tunnel rule and DNS, membership revocation, rollback, takeover and denied writes. Then the cleanup:
-# removing protection, hostnames, apps, managed ingress and a disposable environment deletes what Kedgr owns, after its
-# rules and records, and releases what it adopted.
+# before the guarded tunnel rule and DNS, membership revocation and its retry, rollback, takeover and denied writes. Then
+# the cleanup: removing protection, hostnames, apps, managed ingress and a disposable environment deletes what Kedgr owns,
+# after its rules and records, and releases what it adopted.
 # Acceptance coverage by section:
 # 0: A2, A3, A19; fixture/guide: A5, A17; 1: A1, A7; preflight: A5, A7;
-# 2: A1, A3, A4, A6-A8; 3: A6, A7; 4: A7, A18; 5: A10, A18; 6: A3, A20 and D7;
+# 2: A1, A3, A4, A6-A8; 3: A6, A7; 4: A7, A18; 5, 5a: A10, A18; 6: A3, A20 and D7;
 # 7: A9; 8: origin connectivity only; 8a: A13, A14, A18;
 # 9.1: A11, A18; 9.2: A10, A11, A18; 9.3: A10, A18; 9.4: A18; 9.5: A10, A18;
 # 10.1: A11; 10.2: A12; 10.3: A9, A12; 10.4: A9, A11, A12; 10.5: A12, A18;
@@ -562,6 +562,50 @@ out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply the domain rem
 state=$(fake_state) || die 'read fake state after the domain removal'
 revoked "$state" "$n" || die 'ingress apply revokes every application of the narrowed policy' "$(jq -c '.writes[-6:]' <<<"$state")"
 pass 'ingress apply revokes every application of the narrowed policy'
+
+# 5a. A revocation Cloudflare refuses fails the deploy that removed a member but holds back no other. The agent remembers it
+# across a restart, and an unchanged deploy after the fault clears revokes that application alone, once.
+family='{emails: [a@example.com, b@example.com]}'
+manifest | write_manifest || die 'add b to the family policy again'
+out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || die 'deploy the added member' "$out"
+family='{emails: [a@example.com]}'
+manifest | write_manifest || die 'remove b from the family policy again'
+state=$(fake_state) || die 'read fake state before the refused revocation'
+owed=$(app_id "$state" "$comp_host") || die 'read the application whose revocation is refused'
+users=$(jq -c --arg policy "$family_id" '[.access_apps[] | select(.policies[0].id == $policy) | .id] | sort' <<<"$state") || die 'read the applications of the family policy'
+others=$(jq -c --arg owed "$owed" 'map(select(. != $owed))' <<<"$users") || die 'read the applications whose revocation is accepted'
+expect_eq 'three other applications use the family policy' 3 "$(jq 'length' <<<"$others")"
+config=$(jq -c '.configs[.tunnels[0].id]' <<<"$state") || die 'snapshot rules before the refused revocation'
+# revocations STATE N: the applications revoked after the first N writes, sorted.
+revocations() { jq -c --argjson n "$2" '[.writes[$n:][] | select(.kind == "revoke_tokens") | .target] | sort' <<<"$1"; }
+owed_problem='has sessions still to revoke after an access policy change; run ingress apply'
+fault POST "apps/$owed/revoke_tokens" 500 || die 'refuse one revocation'
+n=$(jq '.writes | length' <<<"$state")
+code=0
+out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || code=$?
+if [ "$code" -eq 0 ]; then fail 'a refused revocation fails the deploy' "$out"; else pass 'a refused revocation fails the deploy'; fi
+expect_contains 'the deploy names the refused revocation' "$out" 'Cloudflare Access token revocation failed'
+state=$(fake_state) || die 'read fake state after the refused revocation'
+expect_eq 'a refused revocation holds back no other' "$others" "$(revocations "$state" "$n")"
+expect_eq 'the policy was narrowed before the refusal' '[{"email":{"email":"a@example.com"}}]' \
+  "$(jq -c --arg policy "$family_id" '.access_policies[$policy].include' <<<"$state")"
+expect_eq 'a refused revocation keeps the tunnel rules' "$config" "$(jq -c '.configs[.tunnels[0].id]' <<<"$state")"
+stop_agent || die 'stop the agent that owes a revocation'
+start_agent || die 'restart the agent that owes a revocation'
+out=$(adm ingress status 2>&1) || die 'read ingress status with a revocation owed' "$out"
+expect_contains 'ingress status names the owed revocation and its remedy' "$out" "1 Access application $owed_problem"
+clear_faults || die 'accept revocations again'
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || die 'repeat the deploy after the fault clears' "$out"
+state=$(fake_state) || die 'read fake state after the retry'
+expect_eq 'an unchanged deploy retries exactly the owed revocation' "[{\"kind\":\"revoke_tokens\",\"target\":\"$owed\"}]" \
+  "$(jq -c --argjson n "$n" '[.writes[$n:][] | {kind, target}]' <<<"$state")"
+out=$(adm ingress status 2>&1) || die 'read ingress status after the retry' "$out"
+expect_eq 'ingress status no longer reports the revocation' '' "$(grep -F "$owed_problem" <<<"$out")"
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || die 'repeat the deploy once more' "$out"
+state=$(fake_state) || die 'read fake state after the second repeat'
+expect_eq 'a finished revocation is not repeated' '[]' "$(jq -c --argjson n "$n" '[.writes[$n:][].kind]' <<<"$state")"
 
 # 6. A rollback after ingress apply narrowed the policy keeps the live policy, even after an agent restart.
 family='{emails: [a@example.com, c@example.com]}'
