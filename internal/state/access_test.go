@@ -293,6 +293,140 @@ func TestAccessStateSeparatesEnvironments(t *testing.T) {
 	ours()
 }
 
+// TestAccessRevocationState checks that owed revocations are recorded together by the lock holder only, once however often
+// they are asked for, forgotten by their exact key, and still there after a restart and in a snapshot.
+func TestAccessRevocationState(t *testing.T) {
+	s, dir, key := testStore(t)
+	ctx := t.Context()
+	want := func(rows ...AccessRevocation) {
+		t.Helper()
+		if got, err := s.AccessRevocations(ctx); err != nil || !slices.Equal(got, rows) {
+			t.Fatalf("revocations = %+v, error %v, want %+v", got, err, rows)
+		}
+	}
+	a, b, elsewhere := AccessRevocation{"acct", "app-a"}, AccessRevocation{"acct", "app-b"}, AccessRevocation{"acct-2", "app-a"}
+	if err := s.RequireAccessRevocations(ctx, "missing", []AccessRevocation{a}); !errors.Is(err, ErrConflict) {
+		t.Errorf("recording without the lock: error %v, want ErrConflict", err)
+	}
+	op := openIngressOp(t, s, "apply")
+	for _, bad := range []AccessRevocation{{"", "app-a"}, {"acct", ""}, {"acct", "app/a"}, {"acct", "app\x00a"}, {"acct", strings.Repeat("a", 65)}} {
+		if err := s.RequireAccessRevocations(ctx, op.ID, []AccessRevocation{a, bad}); err == nil {
+			t.Errorf("revocation %q accepted", bad)
+		}
+	}
+	want()
+	for range 2 {
+		if err := s.RequireAccessRevocations(ctx, op.ID, []AccessRevocation{elsewhere, b, a}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want(a, b, elsewhere)
+	if err := s.CompleteAccessRevocation(ctx, "missing", a); !errors.Is(err, ErrConflict) {
+		t.Errorf("completing without the lock: error %v, want ErrConflict", err)
+	}
+	for range 2 {
+		if err := s.CompleteAccessRevocation(ctx, op.ID, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want(b, elsewhere)
+	if err := s.SetAccessGuard(ctx, op.ID, AccessGuard{"acct", "tunnel-1", "api.example.com", "fixture", "aud-1"}); err != nil {
+		t.Fatal(err)
+	}
+	copied := filepath.Join(t.TempDir(), "snapshot.db")
+	if _, err := s.Snapshot(ctx, copied); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n, guards int
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM ingress_access_revocations WHERE environment='test'), (SELECT count(*) FROM ingress_access_guards WHERE environment='test' AND audience='aud-1')`).Scan(&n, &guards); err != nil || n != 2 || guards != 1 {
+		t.Errorf("snapshot holds %d revocations and %d guards, error %v, want 2 and 1", n, guards, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range []string{"other", "test"} {
+		if s, err = Open(dir, key, env); err != nil {
+			t.Fatal(err)
+		}
+		if env == "other" {
+			want()
+		} else {
+			want(b, elsewhere)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestAccessGuardState checks that a remembered guard needs the lock, replaces its whole pair, belongs to exactly one
+// environment, account and tunnel, and survives clearing the ingress without counting as outstanding work.
+func TestAccessGuardState(t *testing.T) {
+	s, dir, key := testStore(t)
+	ctx := t.Context()
+	want := func(tunnel string, guards ...AccessGuard) {
+		t.Helper()
+		if got, err := s.AccessGuards(ctx, "acct", tunnel); err != nil || !slices.Equal(got, guards) {
+			t.Fatalf("guards of %s = %+v, error %v, want %+v", tunnel, got, err, guards)
+		}
+	}
+	api := AccessGuard{"acct", "tunnel-1", "api.example.com", "fixture", "aud-1"}
+	if err := s.SetAccessGuard(ctx, "missing", api); !errors.Is(err, ErrConflict) {
+		t.Errorf("recording without the lock: error %v, want ErrConflict", err)
+	}
+	op := openIngressOp(t, s, "apply")
+	if err := s.SetIngress(ctx, op.ID, IngressState{AccountID: "acct", APITokenSecret: "CF", TunnelID: "tunnel-1", TunnelName: "demo-test"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []AccessGuard{
+		{"", "tunnel-1", "api.example.com", "fixture", "aud-1"}, {"acct", "", "api.example.com", "fixture", "aud-1"}, {"acct", "tunnel-1", "", "fixture", "aud-1"},
+		{"acct", "tunnel-1", "api.example.com", "", "aud-1"}, {"acct", "tunnel-1", "api.example.com", "fixture", ""}, {"acct", "tunnel-1", "api.example.com", "fixture", "aud 1"},
+	} {
+		if err := s.SetAccessGuard(ctx, op.ID, bad); err == nil {
+			t.Errorf("guard %q accepted", bad)
+		}
+	}
+	want("tunnel-1")
+	replaced, web, elsewhere := api, api, api
+	replaced.TeamName, replaced.Audience = "renamed", "aud-2"
+	web.Hostname, elsewhere.TunnelID = "web.example.com", "tunnel-2"
+	for _, g := range []AccessGuard{web, api, elsewhere, replaced} {
+		if err := s.SetAccessGuard(ctx, op.ID, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want("tunnel-1", replaced, web)
+	want("tunnel-2", elsewhere)
+	if got, err := s.CloudflareAccessOutstanding(ctx); err != nil || got {
+		t.Errorf("outstanding with only guards = %v, error %v", got, err)
+	}
+	if err := s.ClearIngress(ctx, op.ID); err != nil {
+		t.Errorf("clearing the ingress with only guards: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range []string{"other", "test"} {
+		var err error
+		if s, err = Open(dir, key, env); err != nil {
+			t.Fatal(err)
+		}
+		if env == "other" {
+			want("tunnel-1")
+		} else {
+			want("tunnel-1", replaced, web)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // A publication that turns a public hostname protected records the protected intent before its Access writes. When it
 // fails before any application exists, the intent outlives the operation and a restart even though the previous public
 // route row still stands.
@@ -845,6 +979,16 @@ func TestAccessOutstandingSharedAcrossClearIngressInstallDetachAndStatus(t *test
 			},
 			wantBlock: true,
 			wantSum:   "1 Access application, 1 Access policy",
+		},
+		{
+			name: "owed token revocations alone block all operations consistently",
+			seed: func(t *testing.T, s *Store, opID string) {
+				if err := s.RequireAccessRevocations(ctx, opID, []AccessRevocation{{"acct-1", "app-1"}, {"acct-1", "app-2"}}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBlock: true,
+			wantSum:   "2 Access token revocations",
 		},
 	}
 

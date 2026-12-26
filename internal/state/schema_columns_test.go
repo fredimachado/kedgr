@@ -38,7 +38,7 @@ func stateColumns(t *testing.T, db *sql.DB) []string {
 
 func TestFreshAndUpgradedStateHaveTheSameColumns(t *testing.T) {
 	fresh, _, _ := testStoreWithSchema(t, "test", true)
-	dir, keyFile := frozenState(t, "testdata/schema-v36.sql")
+	dir, keyFile := frozenState(t, "testdata/schema-v37.sql")
 	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -62,8 +62,10 @@ func TestFreshAndUpgradedStateHaveTheSameColumns(t *testing.T) {
 		}
 	}
 	freshColumns, upgradedColumns := stateColumns(t, fresh.db), stateColumns(t, upgraded.db)
-	if !slices.Contains(upgradedColumns, "approvals.decision_sealed") {
-		t.Error("upgraded state missing expected column approvals.decision_sealed")
+	for _, column := range []string{"ingress_access_revocations.app_id", "ingress_access_guards.audience"} {
+		if !slices.Contains(upgradedColumns, column) {
+			t.Errorf("upgraded state missing expected column %s", column)
+		}
 	}
 	for _, column := range freshColumns {
 		if !slices.Contains(upgradedColumns, column) {

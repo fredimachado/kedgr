@@ -235,6 +235,30 @@ func TestAccessApprovalIsStableAndDetectsChanges(t *testing.T) {
 		}
 		return string(b)
 	}
+	// owe records a's revocation, instead of any other, as one an earlier run still owed.
+	owe := func(t *testing.T, r *accessApprovalRig, a cloudflare.AccessApp) {
+		op := r.admitSeed()
+		old, err := r.s.AccessRevocations(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range old {
+			if err = r.s.CompleteAccessRevocation(t.Context(), op.ID, row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = r.s.RequireAccessRevocations(t.Context(), op.ID, []state.AccessRevocation{{AccountID: "acct", AppID: a.ID}}); err != nil {
+			t.Fatal(err)
+		}
+		if err = r.s.Finish(t.Context(), op.ID, state.Outcome{State: "succeeded"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// below is another application of the environment under other.example.com.
+	below := func(r *accessApprovalRig, path string) cloudflare.AccessApp {
+		return r.app(cloudflare.AccessName(accessApprovalScope, "app", "other.example.com"), "other.example.com"+path, "168h", r.family.ID)
+	}
+	var second cloudflare.AccessApp
 	const relogin = ": users will log in again after the access policy changes"
 	for _, tc := range []struct {
 		name, path, token string
@@ -321,6 +345,17 @@ func TestAccessApprovalIsStableAndDetectsChanges(t *testing.T) {
 				}
 			}, change: func(t *testing.T, r *accessApprovalRig) { replaceApp(t, r, "new.example.com") }, want: http.StatusConflict,
 			setup: func(t *testing.T, r *accessApprovalRig) { manualApp(t, r, "new.example.com") }},
+		// The revocation owed to one application is settled, and one is owed to another under the same hostname: the preview
+		// reads the same.
+		{name: "owed revocation moved", path: "/deploys", token: apAgentDeploy, body: widenBody, planned: func(t *testing.T, ip api.IngressPlan) {
+			if !slices.Contains(ip.Notes, "other.example.com: users will log in again; an earlier run did not finish revoking their sessions") {
+				t.Errorf("held decision %+v", ip)
+			}
+		}, setup: func(t *testing.T, r *accessApprovalRig) {
+			first := below(r, "/a")
+			second = below(r, "/b")
+			owe(t, r, first)
+		}, change: func(t *testing.T, r *accessApprovalRig) { owe(t, r, second) }, want: http.StatusConflict},
 		// web's application is replaced under the same hostname: the narrowing would revoke another application.
 		{name: "revocation target replaced", path: "/deploys", token: apAgentDeploy, body: func(t *testing.T) string { return deployBody(t, false, "api.example.com") },
 			change: func(t *testing.T, r *accessApprovalRig) { replaceApp(t, r, "web.example.com") }, want: http.StatusConflict},

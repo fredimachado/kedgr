@@ -1,12 +1,12 @@
 #!/bin/bash
 # Exercise the Access fixture, the guided Access token, the Access preflight and protected publication: Access objects
-# before the guarded tunnel rule and DNS, membership revocation, rollback, takeover and denied writes. Then the cleanup:
-# removing protection, hostnames, apps, managed ingress and a disposable environment deletes what Kedgr owns, after its
-# rules and records, and releases what it adopted.
+# before the guarded tunnel rule and DNS, membership revocation and its retry, rollback, takeover and denied writes. Then
+# the cleanup: removing protection, hostnames, apps, managed ingress and a disposable environment deletes what Kedgr owns,
+# after its rules and records, and releases what it adopted.
 # Acceptance coverage by section:
 # 0: A2, A3, A19; fixture/guide: A5, A17; 1: A1, A7; preflight: A5, A7;
-# 2: A1, A3, A4, A6-A8; 3: A6, A7; 4: A7, A18; 5: A10, A18; 6: A3, A20 and D7;
-# 7: A9; 8: origin connectivity only; 8a: A13, A14, A18;
+# 2: A1, A3, A4, A6-A8; 3: A6, A7; 4: A7, A18; 5, 5a: A10, A18; 6: A3, A20 and D7;
+# 7: A9; 8: origin connectivity only; 8a: A13, A14, A18; 8b: A11, A12, A18;
 # 9.1: A11, A18; 9.2: A10, A11, A18; 9.3: A10, A18; 9.4: A18; 9.5: A10, A18;
 # 10.1: A11; 10.2: A12; 10.3: A9, A12; 10.4: A9, A11, A12; 10.5: A12, A18;
 # 10.6: A12, A18; 10.7: A12. The whole scenario contributes to A17.
@@ -69,9 +69,9 @@ extra_policy=''
 protected_line=''
 app_access='        access: family'
 comp_access=', access: family'
-# sib_access protects the public sibling Compose hostname. alert_lines sends alerts to this run's webhook path through the
+# sib_access protects the public sibling Compose hostname and sib_dropped leaves it out. alert_lines sends alerts to this run's webhook path through the
 # alert_secret secret, which alert_set says this run set.
-sib_access='' alert_lines='' alert_set=''
+sib_access='' sib_dropped='' alert_lines='' alert_set=''
 alert_secret=ACCESS_ALERT_URL
 hook_path="/access/$PROJECT/$ENVN/$nonce"
 pinned=''
@@ -128,8 +128,8 @@ $app_access
     deploy: {verify: false}
     hostnames:
       - {hostname: $comp_host, service: web, port: 80$comp_access}
-      - {hostname: $sib_host, service: web, port: 80$sib_access}
 YML
+  [ -n "$sib_dropped" ] || printf '      - {hostname: %s, service: web, port: 80%s}\n' "$sib_host" "$sib_access" || return 1
   [ -n "$late_hosts" ] || return 0
   cat <<YML
   $late:
@@ -563,6 +563,50 @@ state=$(fake_state) || die 'read fake state after the domain removal'
 revoked "$state" "$n" || die 'ingress apply revokes every application of the narrowed policy' "$(jq -c '.writes[-6:]' <<<"$state")"
 pass 'ingress apply revokes every application of the narrowed policy'
 
+# 5a. A revocation Cloudflare refuses fails the deploy that removed a member but holds back no other. The agent remembers it
+# across a restart, and an unchanged deploy after the fault clears revokes that application alone, once.
+family='{emails: [a@example.com, b@example.com]}'
+manifest | write_manifest || die 'add b to the family policy again'
+out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || die 'deploy the added member' "$out"
+family='{emails: [a@example.com]}'
+manifest | write_manifest || die 'remove b from the family policy again'
+state=$(fake_state) || die 'read fake state before the refused revocation'
+owed=$(app_id "$state" "$comp_host") || die 'read the application whose revocation is refused'
+users=$(jq -c --arg policy "$family_id" '[.access_apps[] | select(.policies[0].id == $policy) | .id] | sort' <<<"$state") || die 'read the applications of the family policy'
+others=$(jq -c --arg owed "$owed" 'map(select(. != $owed))' <<<"$users") || die 'read the applications whose revocation is accepted'
+expect_eq 'three other applications use the family policy' 3 "$(jq 'length' <<<"$others")"
+config=$(jq -c '.configs[.tunnels[0].id]' <<<"$state") || die 'snapshot rules before the refused revocation'
+# revocations STATE N: the applications revoked after the first N writes, sorted.
+revocations() { jq -c --argjson n "$2" '[.writes[$n:][] | select(.kind == "revoke_tokens") | .target] | sort' <<<"$1"; }
+owed_problem='has sessions still to revoke after an access policy change; run ingress apply'
+fault POST "apps/$owed/revoke_tokens" 500 || die 'refuse one revocation'
+n=$(jq '.writes | length' <<<"$state")
+code=0
+out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || code=$?
+if [ "$code" -eq 0 ]; then fail 'a refused revocation fails the deploy' "$out"; else pass 'a refused revocation fails the deploy'; fi
+expect_contains 'the deploy names the refused revocation' "$out" 'Cloudflare Access token revocation failed'
+state=$(fake_state) || die 'read fake state after the refused revocation'
+expect_eq 'a refused revocation holds back no other' "$others" "$(revocations "$state" "$n")"
+expect_eq 'the policy was narrowed before the refusal' '[{"email":{"email":"a@example.com"}}]' \
+  "$(jq -c --arg policy "$family_id" '.access_policies[$policy].include' <<<"$state")"
+expect_eq 'a refused revocation keeps the tunnel rules' "$config" "$(jq -c '.configs[.tunnels[0].id]' <<<"$state")"
+stop_agent || die 'stop the agent that owes a revocation'
+start_agent || die 'restart the agent that owes a revocation'
+out=$(adm ingress status 2>&1) || die 'read ingress status with a revocation owed' "$out"
+expect_contains 'ingress status names the owed revocation and its remedy' "$out" "1 Access application $owed_problem"
+clear_faults || die 'accept revocations again'
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || die 'repeat the deploy after the fault clears' "$out"
+state=$(fake_state) || die 'read fake state after the retry'
+expect_eq 'an unchanged deploy retries exactly the owed revocation' "[{\"kind\":\"revoke_tokens\",\"target\":\"$owed\"}]" \
+  "$(jq -c --argjson n "$n" '[.writes[$n:][] | {kind, target}]' <<<"$state")"
+out=$(adm ingress status 2>&1) || die 'read ingress status after the retry' "$out"
+expect_eq 'ingress status no longer reports the revocation' '' "$(grep -F "$owed_problem" <<<"$out")"
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm deploy "$app" --version v1 --manifest-dir "$MAN" 2>&1) || die 'repeat the deploy once more' "$out"
+state=$(fake_state) || die 'read fake state after the second repeat'
+expect_eq 'a finished revocation is not repeated' '[]' "$(jq -c --argjson n "$n" '[.writes[$n:][].kind]' <<<"$state")"
+
 # 6. A rollback after ingress apply narrowed the policy keeps the live policy, even after an agent restart.
 family='{emails: [a@example.com, c@example.com]}'
 manifest | write_manifest || die 'add c to the family policy'
@@ -823,6 +867,113 @@ state=$(fake_state) || die 'read fake state after the restore'
 expect_eq 'the guard policy is gone' 'null' "$(jq -c --arg id "$guard_id" '.access_policies[$id]' <<<"$state")"
 adm secret rm "$alert_secret" >/dev/null || die 'remove the alert webhook secret'
 alert_set=''
+
+# 8b. A rule Kedgr adopted keeps the guard Kedgr put on it when its hostname is dropped, and Kedgr still knows the guard as
+# its own: the hostname can be protected again, repaired after an outside deletion and a failed tunnel update, and made
+# public again, each after an agent restart and without a replacement. The manual rule survives all of it.
+sib_dropped=1
+manifest | write_manifest || die 'drop the sibling hostname'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply without the sibling hostname' "$out"
+sib_service=$(sib_rule "$state" | jq -er 'select(length == 1) | .[0].service') || die 'read the sibling service'
+state=$(fake_state) || die 'read fake state without the sibling hostname'
+expect_eq 'the sibling hostname has no rule' '[]' "$(sib_rule "$state")"
+tunnel_id=$(jq -er '.tunnels[0].id' <<<"$state") || die 'read the tunnel ID'
+config_path="/accounts/$account/cfd_tunnel/$tunnel_id/configurations"
+# put_config FILTER [ARGS]: the operator changes the live tunnel configuration with a jq filter.
+put_config() {
+  local body
+  body=$(jq -c --arg tunnel "$tunnel_id" "${@:2}" ".configs[\$tunnel] | $1 | {config: .}" <<<"$state") || return 1
+  curl_local -fsS -X PUT -H "@$auth_file" -H 'Content-Type: application/json' --data-binary "$body" "http://$addr/client/v4$config_path" >/dev/null
+}
+manual_rule=$(jq -nc --arg host "$sib_host" --arg service "$sib_service" '{hostname: $host, service: $service, originRequest: {connectTimeout: "5s"}}') || die 'encode the manual rule'
+put_config '.ingress = [$rule] + .ingress' --argjson rule "$manual_rule" || die 'add the manual rule'
+manual_rule=$(jq -cS '[.]' <<<"$manual_rule")
+# sib_live: reads the state and prints nothing; sib_now is then the sibling's rules with sorted keys.
+sib_live() { state=$(fake_state) && sib_now=$(sib_rule "$state" | jq -cS .); }
+# unguarded RULES: RULES without their Access guards.
+unguarded() { jq -cS 'map(del(.originRequest.access))' <<<"$1"; }
+# sib_guarded LABEL: the sibling's one rule requires exactly its one application, and is otherwise the manual rule.
+sib_guarded() {
+  protected "$state" "$sib_host" 168h || die "$1" "$state"
+  pass "$1"
+  expect_eq "$1 on the manual rule" "$manual_rule" "$(unguarded "$sib_now")"
+}
+sib_dropped='' sib_access=', access: family'
+manifest | write_manifest || die 'protect the hostname of the manual rule'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'adopt and protect the manual rule' "$out"
+sib_live || die 'read fake state after the adoption'
+sib_guarded 'the adopted rule is guarded'
+guarded_rule=$sib_now
+
+# Dropped: the application goes, the rule and its guard stay. Protected again: a new application, and the guard follows.
+sib_dropped=1
+manifest | write_manifest || die 'drop the hostname of the manual rule'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'release the manual rule' "$out"
+sib_live || die 'read fake state after the release'
+expect_eq 'the release deletes the application' '[]' "$(sib_app "$state")"
+expect_eq 'the released rule keeps its guard' "$guarded_rule" "$sib_now"
+restart_agent || die 'restart the agent after the release'
+sib_dropped=''
+manifest | write_manifest || die 'protect the released hostname again'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'protect the released rule again' "$out"
+sib_live || die 'read fake state after protecting the released rule'
+sib_guarded 'the released rule is guarded again'
+if [ "$sib_now" = "$guarded_rule" ]; then fail 'the guard requires the new application' "$sib_now"; else pass 'the guard requires the new application'; fi
+guarded_rule=$sib_now
+
+# The application is deleted outside Kedgr, and the run that recreates it cannot write the tunnel. After a restart the next
+# run only moves the guard to the application that already exists.
+sib_id=$(app_id "$state" "$sib_host") || die 'find the application of the manual rule'
+curl_local -fsS -X DELETE "http://$addr/_fake/access/apps/$sib_id" >/dev/null || die 'delete the application in Cloudflare'
+curl_local -fsS -X POST -H 'Content-Type: application/json' \
+  --data-binary "$(jq -nc --arg prefix "$config_path" '{method: "PUT", prefix: $prefix, status: 500}')" "http://$addr/_fake/fail" >/dev/null ||
+  die 'refuse the configuration PUT of the repair'
+code=0
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || code=$?
+if [ "$code" -eq 0 ]; then fail 'a failed tunnel update fails the repair' "$out"; else pass 'a failed tunnel update fails the repair'; fi
+expect_contains 'the failed repair names the publication' "$out" 'ingress publish failed'
+sib_live || die 'read fake state after the failed repair'
+recreated=$(app_id "$state" "$sib_host") || die 'find the recreated application'
+if [ "$recreated" = "$sib_id" ]; then fail 'the failed repair created a new application' "$recreated"; else pass 'the failed repair created a new application'; fi
+expect_eq 'the failed repair keeps the old guard' "$guarded_rule" "$sib_now"
+restart_agent || die 'restart the agent after the failed repair'
+clear_faults || die 'allow configuration writes again'
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'finish the repair' "$out"
+sib_live || die 'read fake state after the repair is finished'
+expect_eq 'the next run writes only the tunnel configuration' "[[\"config_put\",\"$tunnel_id\"]]" \
+  "$(jq -c --argjson n "$n" '[.writes[$n:][] | [.kind, .target]]' <<<"$state")"
+sib_guarded 'the finished repair guards the rule'
+expect_eq 'the finished repair keeps the recreated application' "$recreated" "$(app_id "$state" "$sib_host")"
+
+# Dropped and then public: only the guard comes off. Dropped once more, the manual rule is still there.
+sib_dropped=1
+manifest | write_manifest || die 'drop the hostname of the manual rule again'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'release the manual rule again' "$out"
+restart_agent || die 'restart the agent after the second release'
+sib_dropped='' sib_access=''
+manifest | write_manifest || die 'make the released hostname public'
+out=$(adm ingress apply --dry-run --manifest-dir "$MAN" 2>&1) || die 'preview the public hostname' "$out"
+expect_contains 'the preview says the guard comes off' "$out" "$sib_host becomes public; Kedgr removes the Access guard it left on the route"
+sib_live || die 'read fake state before the public hostname'
+n=$(jq '.writes | length' <<<"$state")
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'publish the released hostname without protection' "$out"
+sib_live || die 'read fake state after the public hostname'
+expect_eq 'the public hostname has the manual rule without a guard' "$manual_rule" "$sib_now"
+expect_eq 'the public hostname writes no Access object' '[]' \
+  "$(jq -c --argjson n "$n" '[.writes[$n:][].kind | select(test("^(app|policy|idp)_|^revoke_tokens$"))]' <<<"$state")"
+sib_dropped=1
+manifest | write_manifest || die 'drop the public hostname'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'release the public rule' "$out"
+sib_live || die 'read fake state after the last release'
+expect_eq 'the manual rule stays after the last release' "$manual_rule" "$sib_now"
+# The rest of the scenario starts with a public sibling whose rule Kedgr created.
+put_config '.ingress |= map(select(.hostname != $host))' --arg host "$sib_host" || die 'remove the manual rule'
+sib_dropped=''
+manifest | write_manifest || die 'publish the sibling hostname again'
+out=$(adm ingress apply --manifest-dir "$MAN" 2>&1) || die 'apply the sibling hostname again' "$out"
+state=$(fake_state) || die 'read fake state after section 8b'
+jq -e 'length == 1 and .[0].originRequest == null' <<<"$(sib_rule "$state")" >/dev/null || die 'the sibling has its own public rule again' "$(sib_rule "$state")"
 
 # 9. On a protected environment every preview shows each hostname's Access decision before anything changes.
 history_all() { local a; for a in "$app" "$comp" "$late"; do adm history "$a" --json || return 1; done; }

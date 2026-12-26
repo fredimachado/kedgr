@@ -474,6 +474,7 @@ func (c *Controller) planRemovalRoutes(ctx context.Context, app string, r *remov
 	}
 	sy, err := c.publishSync(ctx, manifest.Manifest{}, "", false)
 	if err == nil {
+		sy.removesApp = true
 		var work ingressWork
 		if work, err = sy.plan(ctx, nil, ownedBy(app), false); err == nil {
 			r.plan.Ingress = work.Plan.Changes
@@ -1201,6 +1202,7 @@ func (c *Controller) removeRoutes(ctx context.Context, opID, app string, step fu
 	if err != nil {
 		return err
 	}
+	sy.removesApp = true
 	work, err := sy.plan(ctx, nil, ownedBy(app), false)
 	if err != nil {
 		return err

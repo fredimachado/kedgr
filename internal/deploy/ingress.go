@@ -122,6 +122,8 @@ type ingressSync struct {
 	access *manifest.CloudflareAccess
 	// rollback is set when the pass publishes a rollback, which never updates an existing Access policy.
 	rollback bool
+	// removesApp is set when the pass only removes one app, which publishes nothing.
+	removesApp bool
 }
 
 // mergeRoutes builds the tunnel's new rule list. A wanted hostname that has a rule keeps its place, so a run that changes
@@ -269,6 +271,7 @@ func (s *ingressSync) plan(ctx context.Context, wants []RouteWant, removable fun
 	s.base = cfg
 	merged, changes, conflicts := mergeRoutes(cfg, wants, owned, removables, replace)
 	conflicts = append(conflicts, accessConflict...)
+	work.Access.PublicGuards = work.Access.leftGuards(wants, merged.Ingress)
 	for _, w := range sortedWants(wants) {
 		// Protection never silently replaces an Access guard someone else put on the hostname's rule.
 		if w.Access != "" && !replace && work.Access.foreignGuard(w, rulesFor(cfg.Ingress, w.Hostname)) {
@@ -512,16 +515,19 @@ func (s *ingressSync) dnsRemoval(ctx context.Context, row state.IngressRoute) (d
 	return step, nil
 }
 
-// apply writes the work of a plan. It prepares the Access objects of protected hostnames first and stores their session,
-// then writes the tunnel configuration, with every guard in place, when it changed, then the DNS records of the wanted
-// hostnames, then the removals, and last the Access cleanup, so an application goes only after its rule and record are
-// settled. It writes nothing when the plan has conflicts, and no route or record when Access preparation fails. What a
-// write made Kedgr's is stored before the next write that can fail: a later run would take an unrecorded rule for
-// somebody else's, and an unrecorded adopted record for Kedgr's own.
+// apply writes the work of a plan. It remembers which Access guards on the tunnel are Kedgr's, prepares the Access
+// objects of protected hostnames and stores their session, then writes the tunnel configuration, with every guard in
+// place, when it changed, then the DNS records of the wanted hostnames, then the removals, and last the Access cleanup, so
+// an application goes only after its rule and record are settled. It writes nothing when the plan has conflicts, and no
+// route or record when Access preparation fails. What a write made Kedgr's is stored before the next write that can fail:
+// a later run would take an unrecorded rule for somebody else's, and an unrecorded adopted record for Kedgr's own.
 func (s *ingressSync) apply(ctx context.Context, work ingressWork) error {
 	plan, steps := work.Plan, work.DNS
 	if len(plan.Conflicts) > 0 {
 		return errIngressConflict
+	}
+	if err := s.preserveAccessGuards(ctx); err != nil {
+		return err
 	}
 	if err := s.prepareAccess(ctx, &work.Access); err != nil {
 		return err

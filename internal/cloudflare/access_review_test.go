@@ -214,6 +214,19 @@ func TestAccessIDsAcceptProviderIdentifiers(t *testing.T) {
 	}
 }
 
+// TestAccessRevocationAcceptsTheDocumentedAnswer checks that Cloudflare's answer to an accepted revocation, HTTP 202 with
+// an empty result, is a success. Refusing it would leave a finished revocation recorded, and each later run would log the
+// same users out again.
+func TestAccessRevocationAcceptsTheDocumentedAnswer(t *testing.T) {
+	c := accessServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprint(w, `{"success":true,"errors":[],"messages":[],"result":{}}`)
+	})
+	if err := c.RevokeAccessTokens(context.Background(), accessID, accessID); err != nil {
+		t.Fatalf("accepted revocation refused: %v", err)
+	}
+}
+
 func TestAccessMalformedForeignObjectsStillFail(t *testing.T) {
 	for _, kind := range []string{"apps", "policies"} {
 		t.Run(kind, func(t *testing.T) {

@@ -82,8 +82,29 @@ type accessWork struct {
 	Policies       []accessPolicyStep
 	Apps           []accessAppStep
 	Revoke         []accessRevocation
+	// Retry are the applications an earlier run still owed a revocation and no write of this pass revokes. Gone are the owed
+	// ones that are no longer in the account.
+	Retry []accessRevocation
+	Gone  []state.AccessRevocation
+	// Guards are the guards Kedgr remembers having put on this tunnel's rules, by hostname. PublicGuards are the public
+	// hostnames without an application step whose rule still has theirs, which the pass removes; plan sets them once it has
+	// read the rules.
+	Guards       map[string]state.AccessGuard
+	PublicGuards []string
 	// Forget are the intents of the hostnames the pass drops. They go last, so a cleanup cut short is found again.
 	Forget []state.AccessIntent
+}
+
+// revokedBy returns the revocations one write of the work triggers: those of the update of policy, or those of the rebind
+// of application appID when policy is empty.
+func (w accessWork) revokedBy(policy, appID string) []accessRevocation {
+	var out []accessRevocation
+	for _, r := range w.Revoke {
+		if r.Policy == policy && (policy != "" || r.AppID == appID) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // app returns the application step of hostname, if the work has one.
@@ -98,13 +119,13 @@ func (w accessWork) app(hostname string) (accessAppStep, bool) {
 
 // guardWrite reports whether publishing want needs a write to the Access guard of its existing rule. A protected want
 // needs one unless the rule already requires exactly the audience of the application this work keeps for it; an
-// application it creates has no audience yet. A public want needs one only to remove a guard that requires the audience
-// of the application Kedgr recorded for the hostname. Any other guard on a public rule is left alone.
+// application it creates has no audience yet. A public want needs one only to remove a guard that is Kedgr's. Any other
+// guard on a public rule is left alone.
 func (w accessWork) guardWrite(want RouteWant, rule cloudflare.Rule) bool {
 	current, err := rule.AccessGuard()
 	step, ok := w.app(want.Hostname)
 	if want.Access == "" {
-		return ok && err == nil && (step.Action == accessDelete || step.Action == accessRelease) && w.ownGuard(current, step)
+		return err == nil && w.ownGuard(want.Hostname, current, step)
 	}
 	if err != nil || current == nil || !ok || step.Live == nil || step.Action == accessCreate {
 		return true
@@ -146,9 +167,11 @@ type accessPlanner struct {
 
 // accessRecords is the environment's recorded Access state, read once per planning pass.
 type accessRecords struct {
-	apps     []state.AccessApplication
-	policies []state.AccessPolicy
-	intents  []state.AccessIntent
+	apps        []state.AccessApplication
+	policies    []state.AccessPolicy
+	intents     []state.AccessIntent
+	revocations []state.AccessRevocation
+	guards      map[string]state.AccessGuard // of the sync's account and tunnel, by hostname
 }
 
 func (s *ingressSync) accessRecords(ctx context.Context) (accessRecords, error) {
@@ -160,15 +183,26 @@ func (s *ingressSync) accessRecords(ctx context.Context) (accessRecords, error) 
 	if r.policies, err = s.c.Store.AccessPolicies(ctx); err != nil {
 		return r, err
 	}
-	r.intents, err = s.c.Store.AccessIntents(ctx, "")
+	if r.intents, err = s.c.Store.AccessIntents(ctx, ""); err != nil {
+		return r, err
+	}
+	if r.revocations, err = s.c.Store.AccessRevocations(ctx); err != nil {
+		return r, err
+	}
+	guards, err := s.c.Store.AccessGuards(ctx, s.st.AccountID, s.st.TunnelID)
+	r.guards = map[string]state.AccessGuard{}
+	for _, g := range guards {
+		r.guards[g.Hostname] = g
+	}
 	return r, err
 }
 
 // accessMoved is the conflict of a pass whose account or tunnel is not the stored ingress's while the environment still
-// records Access objects or protection there. Those objects would be left behind, and their guards with the old tunnel.
+// records Access objects, protection or owed revocations there. Those objects would be left behind, and their guards with
+// the old tunnel.
 func (s *ingressSync) accessMoved(ctx context.Context, r accessRecords) (string, error) {
 	protected := slices.ContainsFunc(r.intents, func(i state.AccessIntent) bool { return i.Policy != "" })
-	if len(r.apps) == 0 && len(r.policies) == 0 && !protected {
+	if len(r.apps) == 0 && len(r.policies) == 0 && len(r.revocations) == 0 && !protected {
 		return "", nil
 	}
 	st, err := s.c.Store.Ingress(ctx)
@@ -191,7 +225,11 @@ func (s *ingressSync) accessMoved(ctx context.Context, r accessRecords) (string,
 // A hostname is dropped when it is not wanted and removable lets the pass remove its route. Everything else the
 // environment records stays: a policy is cleaned up only when no want, no retained application and no retained
 // protected intent names it. The inventory is read from the sync's account, the stored one in removals, and afresh in
-// every pass; a pass with no protected want and nothing to clean up makes no Access request.
+// every pass; a pass with no protected want, nothing to clean up and no revocation owed makes no Access request. A
+// remembered guard is no reason for one, because the tunnel's rules show whether it is still there.
+//
+// The removal of one app publishes nothing, so it leaves the revocations owed to other applications recorded: Cloudflare
+// refusing one of them must not keep an app, or an environment being destroyed app by app, from being removed.
 func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removable func(state.IngressRoute) bool, replace bool) (accessWork, error) {
 	records, err := s.accessRecords(ctx)
 	if err != nil {
@@ -236,16 +274,20 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 			refs[row.Policy] = true
 		}
 	}
-	need = need || slices.ContainsFunc(records.policies, func(row state.AccessPolicy) bool { return row.AccountID == s.st.AccountID && !refs[row.Name] })
+	owed := records.revocations
+	if s.removesApp {
+		owed = nil
+	}
+	need = need || len(owed) > 0 || slices.ContainsFunc(records.policies, func(row state.AccessPolicy) bool { return row.AccountID == s.st.AccountID && !refs[row.Name] })
 	if !need {
-		return accessWork{Forget: forget}, nil
+		return accessWork{Forget: forget, Guards: records.guards}, nil
 	}
 	if s.managed.managed && !s.managed.access {
 		return accessWork{}, errManagedAccessAppsPermission
 	}
 	p := &accessPlanner{s: s, id: s.c.id(), replace: replace, session: accessSession(s.access),
 		policyRows: map[string]state.AccessPolicy{}, appRows: map[string]state.AccessApplication{}}
-	p.work.Forget = forget
+	p.work.Forget, p.work.Guards = forget, records.guards
 	subject := cloudflare.AccessSubject{Owner: p.id, Hostnames: sortedKeys(wanted)}
 	for _, row := range records.policies {
 		if row.AccountID == s.st.AccountID {
@@ -259,6 +301,9 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 			subject.AppIDs = append(subject.AppIDs, row.AppID)
 			subject.Hostnames = append(subject.Hostnames, row.Hostname)
 		}
+	}
+	for _, r := range owed {
+		subject.AppIDs = append(subject.AppIDs, r.AppID)
 	}
 	if p.inv, err = s.cf.AccessInventory(ctx, s.st.AccountID, subject); err != nil {
 		return accessWork{}, s.accessReadError(err)
@@ -309,7 +354,7 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 	sort.SliceStable(p.work.Apps, func(i, j int) bool { return p.work.Apps[i].Want.Hostname < p.work.Apps[j].Want.Hostname })
 	p.conflicts = append(p.conflicts, p.work.sharedApplications()...)
 	p.attachments()
-	p.revocations()
+	p.revocations(owed)
 	if len(p.conflicts) > 0 {
 		return p.work, p.conflicts
 	}
@@ -763,8 +808,10 @@ func (p *accessPlanner) attachments() {
 }
 
 // revocations lists the applications whose users must log in again: every live application using a policy whose update
-// removes a member, and every existing application rebound to a policy without one of its old members.
-func (p *accessPlanner) revocations() {
+// removes a member, and every existing application rebound to a policy without one of its old members. An application in
+// owed that none of those writes revokes is retried, unless the pass deletes it, which ends its tokens too, or the
+// complete inventory no longer has it.
+func (p *accessPlanner) revocations(owed []state.AccessRevocation) {
 	hostOf := func(a cloudflare.AccessAppUse) string {
 		for _, row := range p.appRows {
 			if row.AppID == a.ID {
@@ -821,10 +868,28 @@ func (p *accessPlanner) revocations() {
 			add(app.Live.ID, app.Want.Hostname, "")
 		}
 	}
-	sort.SliceStable(p.work.Revoke, func(i, j int) bool {
-		a, b := p.work.Revoke[i], p.work.Revoke[j]
-		return a.Hostname < b.Hostname || a.Hostname == b.Hostname && a.AppID < b.AppID
-	})
+	for _, app := range p.work.Apps {
+		if app.Action == accessDelete {
+			seen[app.Live.ID] = true
+		}
+	}
+	for _, r := range owed {
+		if seen[r.AppID] {
+			continue
+		}
+		i := slices.IndexFunc(p.inv.Users, func(a cloudflare.AccessAppUse) bool { return a.ID == r.AppID })
+		if i < 0 {
+			p.work.Gone = append(p.work.Gone, r)
+			continue
+		}
+		p.work.Retry = append(p.work.Retry, accessRevocation{AppID: r.AppID, Hostname: hostOf(p.inv.Users[i])})
+	}
+	for _, list := range [][]accessRevocation{p.work.Revoke, p.work.Retry} {
+		sort.SliceStable(list, func(i, j int) bool {
+			a, b := list[i], list[j]
+			return a.Hostname < b.Hostname || a.Hostname == b.Hostname && a.AppID < b.AppID
+		})
+	}
 }
 
 // accessTransition says how the protection of host changes from the policy before to the policy after, where an empty
@@ -904,8 +969,8 @@ func (w accessWork) decision(host string) string {
 }
 
 // notes are the plan notes of the work: each policy it updates, which changes every hostname using it, and each policy it
-// deletes or releases, then each hostname whose users log in again, once, in hostname order. Member values stay out of
-// them.
+// deletes or releases, then each hostname whose users log in again, once, in hostname order, those of this pass's writes
+// before those an earlier run still owed. Member values stay out of them.
 func (w accessWork) notes() []string {
 	var out []string
 	for _, p := range w.Policies {
@@ -931,6 +996,18 @@ func (w accessWork) notes() []string {
 			seen[r.Hostname] = true
 			out = append(out, r.Hostname+": users will log in again after the access policy changes")
 		}
+	}
+	for _, r := range w.Retry {
+		if !seen[r.Hostname] {
+			seen[r.Hostname] = true
+			out = append(out, r.Hostname+": users will log in again; an earlier run did not finish revoking their sessions")
+		}
+	}
+	if len(w.Gone) > 0 {
+		out = append(out, "an Access application with sessions still to revoke is no longer in Cloudflare; Kedgr forgets the revocation")
+	}
+	for _, host := range w.PublicGuards {
+		out = append(out, host+" becomes public; Kedgr removes the Access guard it left on the route")
 	}
 	return out
 }
@@ -960,12 +1037,13 @@ type accessDigestApp struct {
 }
 
 // digest fingerprints what the decisions and notes rest on but do not show: each policy's desired members and live
-// content, the live application of each hostname with its policies, and the applications whose users log in again. Two
-// live policies with members of the same number, or two applications under one hostname, read the same in a preview and
-// differ here, so a held approval refuses them. It is empty when the work has no Access step. Member values and IDs only
-// enter the hash.
+// content, the live application of each hostname with its policies, the applications whose users log in again, the
+// revocations an earlier run still owed, and the public hostnames that lose a remembered guard. Two live policies with
+// members of the same number, or two applications under one hostname, read the same in a preview and differ here, so a
+// held approval refuses them. It is empty when the work has no Access step and removes no remembered guard. Member values
+// and IDs only enter the hash.
 func (w accessWork) digest() string {
-	if len(w.Policies) == 0 && len(w.Apps) == 0 && len(w.Revoke) == 0 && !w.CreateProvider {
+	if len(w.Policies) == 0 && len(w.Apps) == 0 && len(w.Revoke) == 0 && len(w.Retry) == 0 && len(w.Gone) == 0 && len(w.PublicGuards) == 0 && !w.CreateProvider {
 		return ""
 	}
 	sorted := func(values []string) []string {
@@ -992,7 +1070,10 @@ func (w accessWork) digest() string {
 		Policies       []accessDigestPolicy `json:"policies"`
 		Apps           []accessDigestApp    `json:"apps"`
 		Revoke         []string             `json:"revoke"`
-	}{ProviderID: w.ProviderID, CreateProvider: w.CreateProvider, Policies: []accessDigestPolicy{}, Apps: []accessDigestApp{}, Revoke: []string{}}
+		Retry          []string             `json:"retry,omitempty"`
+		Gone           []string             `json:"gone,omitempty"`
+		PublicGuards   []string             `json:"public_guards,omitempty"`
+	}{ProviderID: w.ProviderID, CreateProvider: w.CreateProvider, Policies: []accessDigestPolicy{}, Apps: []accessDigestApp{}, Revoke: []string{}, PublicGuards: w.PublicGuards}
 	for _, p := range w.Policies {
 		d := accessDigestPolicy{Name: p.Name, Action: p.Action, Desired: members(p.Desired.Include)}
 		if p.Live != nil {
@@ -1020,6 +1101,12 @@ func (w accessWork) digest() string {
 		in.Revoke = append(in.Revoke, r.Hostname+"\x00"+r.AppID)
 	}
 	sorted(in.Revoke)
+	for _, r := range w.Retry {
+		in.Retry = append(in.Retry, r.Hostname+"\x00"+r.AppID)
+	}
+	for _, r := range w.Gone {
+		in.Gone = append(in.Gone, r.AppID)
+	}
 	sort.SliceStable(in.Policies, func(i, j int) bool { return in.Policies[i].Name < in.Policies[j].Name })
 	sort.SliceStable(in.Apps, func(i, j int) bool { return in.Apps[i].Hostname < in.Apps[j].Hostname })
 	encoded, err := json.Marshal(in)
@@ -1088,17 +1175,79 @@ func sameAccessMembers(a, b []cloudflare.AccessRule) bool {
 	return !removedAccessMembers(a, b) && !removedAccessMembers(b, a)
 }
 
-// ownGuard reports whether guard is Kedgr's to replace or remove: its team is the recorded team and it requires exactly the
-// recorded audience of the hostname's application, or the work's team and exactly the audience of the application found
-// for it. Any other guard, one that also requires another audience included, is foreign. A nil guard is nobody's.
-func (w accessWork) ownGuard(guard *cloudflare.AccessGuard, step accessAppStep) bool {
+// requiresExactly reports whether guard requires a token of exactly team and exactly the one audience aud.
+func requiresExactly(guard *cloudflare.AccessGuard, team, aud string) bool {
+	return guard != nil && guard.Required && guard.TeamName == team && slices.Equal(guard.AudTag, []string{aud})
+}
+
+// ownGuard reports whether guard, on the rule of host, is Kedgr's to replace or remove: its team is the recorded team and
+// it requires exactly the recorded audience of the hostname's application, or the work's team and exactly the audience of
+// the application found for it, or exactly the pair Kedgr remembers for the hostname on this tunnel, which outlives the
+// application. Any other guard, one that also requires another audience included, is foreign. A nil guard is nobody's.
+func (w accessWork) ownGuard(host string, guard *cloudflare.AccessGuard, step accessAppStep) bool {
 	if guard == nil {
 		return false
 	}
 	if step.Previous != nil && guard.TeamName == step.Previous.TeamName && slices.Equal(guard.AudTag, []string{step.Previous.Audience}) {
 		return true
 	}
-	return step.Live != nil && guard.TeamName == w.TeamName && slices.Equal(guard.AudTag, []string{step.Live.AUD})
+	if step.Live != nil && guard.TeamName == w.TeamName && slices.Equal(guard.AudTag, []string{step.Live.AUD}) {
+		return true
+	}
+	left, ok := w.Guards[host]
+	return ok && requiresExactly(guard, left.TeamName, left.Audience)
+}
+
+// leftGuards returns the public wants without an application step whose rule in rules has a guard Kedgr left on it, in
+// hostname order. An application step already says what happens to the guard of its hostname.
+func (w accessWork) leftGuards(wants []RouteWant, rules []cloudflare.Rule) []string {
+	var out []string
+	for _, want := range sortedWants(wants) {
+		if _, ok := w.app(want.Hostname); ok || want.Access != "" {
+			continue
+		}
+		if slices.ContainsFunc(rulesFor(rules, want.Hostname), func(r cloudflare.Rule) bool { return w.guardWrite(want, r) }) {
+			out = append(out, want.Hostname)
+		}
+	}
+	return out
+}
+
+// preserveAccessGuards remembers, for every application Kedgr created or took over, the guard the tunnel's rule still
+// requires for it. It runs before the pass replaces or forgets the application's row, the only other place that says the
+// guard is Kedgr's. A guard is stored only when the rule the plan read requires exactly the row's team and audience, so a
+// later match can only be a guard Kedgr wrote; that of an adopted application is its operator's and is never stored. In
+// every other case what is remembered stays as it was.
+func (s *ingressSync) preserveAccessGuards(ctx context.Context) error {
+	rows, err := s.c.Store.AccessApplications(ctx, "")
+	if err != nil {
+		return errIngressState
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	st, err := s.c.Store.Ingress(ctx)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return errIngressState
+	}
+	if err != nil || st.TunnelID == "" || st.AccountID != s.st.AccountID || st.TunnelID != s.st.TunnelID {
+		return nil
+	}
+	for _, row := range rows {
+		if !row.Created || row.AccountID != st.AccountID {
+			continue
+		}
+		if !slices.ContainsFunc(rulesFor(s.base.Ingress, row.Hostname), func(r cloudflare.Rule) bool {
+			guard, err := r.AccessGuard()
+			return err == nil && requiresExactly(guard, row.TeamName, row.Audience)
+		}) {
+			continue
+		}
+		if err := s.c.Store.SetAccessGuard(ctx, s.opID, state.AccessGuard{AccountID: st.AccountID, TunnelID: st.TunnelID, Hostname: row.Hostname, TeamName: row.TeamName, Audience: row.Audience}); err != nil {
+			return errIngressState
+		}
+	}
+	return nil
 }
 
 // foreignGuard reports whether one of rules, the existing rules of a protected want's hostname, carries an Access guard
@@ -1107,7 +1256,7 @@ func (w accessWork) foreignGuard(want RouteWant, rules []cloudflare.Rule) bool {
 	step, _ := w.app(want.Hostname)
 	for _, r := range rules {
 		guard, err := r.AccessGuard()
-		if err != nil || (guard != nil && !w.ownGuard(guard, step)) {
+		if err != nil || (guard != nil && !w.ownGuard(want.Hostname, guard, step)) {
 			return true
 		}
 	}
@@ -1148,11 +1297,29 @@ func (s *ingressSync) recordAccessIntents(ctx context.Context, wants []RouteWant
 
 // prepareAccess makes the Access objects of work exist before any route is published: the one-time PIN login method,
 // then the policies, then the applications, recording each as it is written. A narrowed policy's applications have their
-// tokens revoked right after its update; a rebound application's right after it is attached to its new policy. It fills in
-// the IDs and audiences the guards need. The first failure stops it with a fixed refusal; nothing is published, and
-// what it already prepared stays recorded for the next run.
+// tokens revoked right after its update; a rebound application's right after it is attached to its new policy. Both are
+// recorded as owed before the write, because afterwards nothing in Cloudflare shows them; what an earlier run still owed
+// comes first. It fills in the IDs and audiences the guards need. The first failure stops it with a fixed refusal, except
+// that a revocation Cloudflare does not accept lets the other writes and revocations finish, and is returned last. After
+// any failure nothing is published, and what it already prepared stays recorded for the next run.
 func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error {
 	account := s.st.AccountID
+	var refused error
+	revoke := func(revocations []accessRevocation) error {
+		first, err := s.revoke(ctx, revocations)
+		if refused == nil {
+			refused = first
+		}
+		return err
+	}
+	for _, r := range work.Gone {
+		if err := s.c.Store.CompleteAccessRevocation(ctx, s.opID, r); err != nil {
+			return errIngressState
+		}
+	}
+	if err := revoke(work.Retry); err != nil {
+		return err
+	}
 	if work.CreateProvider {
 		idp, err := s.cf.CreateOneTimePIN(ctx, account)
 		if err != nil || idp.ID == "" {
@@ -1174,17 +1341,20 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 			live, err = s.cf.CreateAccessPolicy(ctx, account, step.Desired)
 			step.Live, created = &live, true
 		case accessUpdate:
-			live, err = s.cf.UpdateAccessPolicy(ctx, account, step.Live.ID, step.Desired)
-			step.Live, created = &live, true
-		case accessAdopt:
-			created = false
-		}
-		// Cloudflare accepted the narrowing, so its users log in again before the answer is checked: once the policy matches,
-		// a later run no longer sees the narrowing.
-		if step.Action == accessUpdate && err == nil {
-			if err = s.revoke(ctx, work.Revoke, func(r accessRevocation) bool { return r.Policy == step.Name }); err != nil {
+			narrowed := work.revokedBy(step.Name, "")
+			if err = s.requireRevocations(ctx, narrowed); err != nil {
 				return err
 			}
+			live, err = s.cf.UpdateAccessPolicy(ctx, account, step.Live.ID, step.Desired)
+			step.Live, created = &live, true
+			// Cloudflare accepted the narrowing, so its users log in again before the answer is checked.
+			if err == nil {
+				if err = revoke(narrowed); err != nil {
+					return err
+				}
+			}
+		case accessAdopt:
+			created = false
 		}
 		if wrote := step.Action == accessCreate || step.Action == accessUpdate; wrote && err == nil && live.ID != "" {
 			// The answer must be the policy Kedgr asked for; a field it leaves out is read back.
@@ -1219,10 +1389,6 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 		// An application at the recorded ID that carries this environment's exact mark is Kedgr's, even if a takeover was cut
 		// short before it was recorded as created.
 		created := step.Previous == nil || step.Previous.Created || step.Live != nil && step.Live.Name == spec.Name
-		target := ""
-		if step.Live != nil && (step.Action == accessUpdate || step.Action == accessTakeOver) {
-			target = step.Live.ID
-		}
 		var live cloudflare.AccessApp
 		var err error
 		switch step.Action {
@@ -1230,18 +1396,22 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 			live, err = s.cf.CreateAccessApp(ctx, account, spec)
 			step.Live, created = &live, true
 		case accessUpdate, accessTakeOver:
+			rebound := work.revokedBy("", step.Live.ID)
+			if err = s.requireRevocations(ctx, rebound); err != nil {
+				return err
+			}
 			live, err = s.cf.UpdateAccessApp(ctx, account, step.Live.ID, spec)
 			step.Live, created = &live, true
+			// Cloudflare accepted the rebind, so the application's users log in again before the answer is checked.
+			if err == nil {
+				if err = revoke(rebound); err != nil {
+					return err
+				}
+			}
 		case accessAdopt:
 			created = false
 		}
 		wrote := step.Action == accessCreate || step.Action == accessUpdate || step.Action == accessTakeOver
-		// Cloudflare accepted the rebind, so the application's users log in again before the answer is checked.
-		if target != "" && err == nil {
-			if err = s.revoke(ctx, work.Revoke, func(r accessRevocation) bool { return r.Policy == "" && r.AppID == target }); err != nil {
-				return err
-			}
-		}
 		if err == nil && step.Live != nil && step.Live.ID != "" && (step.Live.AUD == "" || wrote && appAnswerIncomplete(*step.Live)) {
 			// A write answer without the audience, or without a field the check below needs, is read back.
 			live, err = s.cf.AccessApp(ctx, account, step.Live.ID)
@@ -1262,7 +1432,7 @@ func (s *ingressSync) prepareAccess(ctx context.Context, work *accessWork) error
 			}
 		}
 	}
-	return nil
+	return refused
 }
 
 // accessResultError stands for a write that answered without the object Kedgr needs.
@@ -1273,31 +1443,55 @@ func accessResultError(err error) error {
 	return err
 }
 
-// revoke revokes the tokens of the revocations that pick selects. A refused revocation names the missing permission;
-// any other failure stops publication with the revocation refusal.
-func (s *ingressSync) revoke(ctx context.Context, revocations []accessRevocation, pick func(accessRevocation) bool) error {
+// owed is the state row of r.
+func (s *ingressSync) owed(r accessRevocation) state.AccessRevocation {
+	return state.AccessRevocation{AccountID: s.st.AccountID, AppID: r.AppID}
+}
+
+// requireRevocations records that revocations are owed, before the write that makes them necessary.
+func (s *ingressSync) requireRevocations(ctx context.Context, revocations []accessRevocation) error {
+	if len(revocations) == 0 {
+		return nil
+	}
+	rows := make([]state.AccessRevocation, 0, len(revocations))
 	for _, r := range revocations {
-		if !pick(r) {
-			continue
-		}
-		if err := s.cf.RevokeAccessTokens(ctx, s.st.AccountID, r.AppID); err != nil {
-			if cloudflare.AccessDenied(err) {
-				return s.managedAccessRefusal(errAccessAppsPermission)
-			}
-			return errAccessRevoke
-		}
+		rows = append(rows, s.owed(r))
+	}
+	if err := s.c.Store.RequireAccessRevocations(ctx, s.opID, rows); err != nil {
+		return errIngressState
 	}
 	return nil
 }
 
+// revoke revokes the tokens of every one of revocations, and forgets each that Cloudflare accepted. refused is the
+// refusal of the first one it did not accept, which stays owed: the missing permission, or the revocation refusal. err
+// means the state could not be written, which stops the run at once.
+func (s *ingressSync) revoke(ctx context.Context, revocations []accessRevocation) (refused, err error) {
+	for _, r := range revocations {
+		if err := s.cf.RevokeAccessTokens(ctx, s.st.AccountID, r.AppID); err != nil {
+			if refused == nil {
+				refused = errAccessRevoke
+				if cloudflare.AccessDenied(err) {
+					refused = s.managedAccessRefusal(errAccessAppsPermission)
+				}
+			}
+			continue
+		}
+		if err := s.c.Store.CompleteAccessRevocation(ctx, s.opID, s.owed(r)); err != nil {
+			return refused, errIngressState
+		}
+	}
+	return refused, nil
+}
+
 // guardedConfig is cfg with the connector guard of every Access decision in place: a protected hostname's rule requires
-// its application's audience, and a public hostname's rule loses a guard that required its recorded application's
-// audience. A dropped hostname's released rule keeps its guard. Other rules and fields are unchanged.
+// its application's audience, and a public hostname's rule loses a guard that is Kedgr's. A dropped hostname's released
+// rule keeps its guard. Other rules and fields are unchanged.
 func (w accessWork) guardedConfig(cfg cloudflare.TunnelConfig) (cloudflare.TunnelConfig, error) {
 	out := cloudflare.TunnelConfig{Ingress: slices.Clone(cfg.Ingress), Extra: cfg.Extra}
 	for i, r := range out.Ingress {
 		step, ok := w.app(r.Hostname)
-		if r.Hostname == "" || r.Path != "" || !ok || step.Dropped {
+		if r.Hostname == "" || r.Path != "" || step.Dropped || !ok && !slices.Contains(w.PublicGuards, r.Hostname) {
 			continue
 		}
 		var guard *cloudflare.AccessGuard
@@ -1306,7 +1500,7 @@ func (w accessWork) guardedConfig(cfg cloudflare.TunnelConfig) (cloudflare.Tunne
 				return cfg, errAccessUpdate
 			}
 			guard = &cloudflare.AccessGuard{Required: true, TeamName: w.TeamName, AudTag: []string{step.Live.AUD}}
-		} else if current, err := r.AccessGuard(); err != nil || !w.ownGuard(current, step) {
+		} else if current, err := r.AccessGuard(); err != nil || !w.ownGuard(r.Hostname, current, step) {
 			continue
 		}
 		guarded, err := r.WithAccessGuard(guard)
@@ -1428,6 +1622,10 @@ func (s *ingressSync) finishAccess(ctx context.Context, work accessWork) error {
 		if step.Action == accessDelete {
 			if err := s.cf.DeleteAccessApp(ctx, account, step.Live.ID); err != nil && !notFound(err) {
 				return s.accessWriteError(accessApps, err)
+			}
+			// Its tokens ended with it, so a revocation an earlier run still owed is settled.
+			if err := s.c.Store.CompleteAccessRevocation(ctx, s.opID, state.AccessRevocation{AccountID: account, AppID: step.Live.ID}); err != nil {
+				return errIngressState
 			}
 		}
 		if err := s.c.Store.DeleteAccessApplication(ctx, s.opID, step.Want.Hostname); err != nil {
