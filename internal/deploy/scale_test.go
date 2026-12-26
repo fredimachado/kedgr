@@ -842,6 +842,18 @@ func TestScaleDryRunReportsTheLastUpdate(t *testing.T) {
 
 func TestRestartRepairsAPausedUpdate(t *testing.T) {
 	c, f := pausedUpdateFixture(t, "paused")
+	assertRestartRepairs(t, c, f)
+	// A deploy refuses this one (see TestPredecessorObservationRejectsMixedTasks), so the restart is its way out.
+	for _, status := range []string{"paused", "rollback_paused"} {
+		t.Run("adopted, "+status, func(t *testing.T) {
+			c, f, _ := adoptedScaleFixture(t, 2, status)
+			assertRestartRepairs(t, c, f)
+		})
+	}
+}
+
+func assertRestartRepairs(t *testing.T, c *Controller, f *swarmTasks) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
 		op := admitSwarmOp(t, ctx, c.Store, f, "restart-paused", "restart")

@@ -239,6 +239,7 @@ func TestScaleChecksHealthBeforeWriting(t *testing.T) {
 		{name: "check only in the image", nodes: []string{"n1", "n2"}, replicas: 2, want: scaleBlindText, reads: 1},
 		{name: "check only in the image, same count", nodes: []string{"n1", "n2"}, replicas: 1, want: scaleBlindText, reads: 1},
 		{name: "check turned off", container: `,"Healthcheck":{"Test":["NONE"]}`, nodes: []string{"n1", "n2"}, replicas: 2, want: scaleBlindText, reads: 1},
+		{name: "uptime in the manifest, check only in the image", manifest: &uptime, nodes: []string{"n1", "n2"}, replicas: 2, want: scaleBlindText, reads: 1},
 		{name: "node list unreadable", nodes: []string{"n1"}, listErr: engine.ErrTransport, replicas: 2, want: preflightFailed, reads: 1},
 		{name: "one server", nodes: []string{"n1"}, replicas: 2, reads: 1},
 		{name: "to zero", nodes: []string{"n1", "n2"}, replicas: 0},
@@ -278,20 +279,40 @@ func TestScaleChecksHealthBeforeWriting(t *testing.T) {
 	}
 }
 
-// The added replica's first task fails and a healthy one follows. The scale waits for it and resumes nothing.
+// The added replica's first task fails. The scale waits until a healthy one follows, and resumes nothing.
 func TestScaleOfAnAdoptedServiceFinishesAfterAFailedStart(t *testing.T) {
 	c, f, before := adoptedScaleFixture(t, 2, "")
 	f.failing = true
-	f.setOnListing(func(tasks []engine.ServiceTask) {
-		if len(tasks) != 3 || tasks[2].State != "failed" {
-			return
+	synctest.Test(t, func(t *testing.T) {
+		shown := make(chan engine.ServiceTask, 1)
+		f.setOnListing(func(tasks []engine.ServiceTask) {
+			if len(tasks) == 3 && tasks[2].State == "failed" {
+				select {
+				case shown <- tasks[2]:
+				default:
+				}
+			}
+		})
+		op := admitSwarmOp(t, t.Context(), c.Store, f, "scale", "scale")
+		result := make(chan state.Outcome, 1)
+		go func() { result <- c.runOperation(t.Context(), op, Actor{Admin: true}, scaleFrom(nil, 3)) }()
+		var retry engine.ServiceTask
+		select {
+		case retry = <-shown:
+		case out := <-result:
+			t.Fatalf("scale = %s: %s, before it listed the failed task", out.State, out.Public.Category().Text())
 		}
-		retry := tasks[2]
+		synctest.Wait()
+		select {
+		case out := <-result:
+			t.Fatalf("scale = %s: %s, before its new replica ran", out.State, out.Public.Category().Text())
+		default:
+		}
 		retry.ID, retry.ContainerID, retry.State, retry.Err, retry.ExitCode = "task-4", "c-4", "running", "", nil
 		f.appendTask(retry)
-	})
-	synctest.Test(t, func(t *testing.T) {
-		scaleTo(t, c, f, 3)
+		if out := <-result; out.State != "succeeded" {
+			t.Fatalf("scale = %s: %s", out.State, out.Public.Category().Text())
+		}
 		if got := f.recordedWrites(); !slices.Equal(got, []string{"forward"}) {
 			t.Errorf("writes = %v, want the scale's alone", got)
 		}
