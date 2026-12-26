@@ -1713,8 +1713,8 @@ func (s *Store) ClearKeptTunnel(ctx context.Context, opID string) error {
 }
 
 // ClearIngress removes the environment's managed ingress configuration, every route in it and its remaining public
-// Access intents. It refuses while an Access application, policy or protected intent is outstanding: cleanup settles
-// those first, and clearing them here would lose what a retry needs. It requires the environment lock to be held by opID.
+// Access intents. It refuses while an Access application, policy, protected intent or token revocation is outstanding:
+// cleanup settles those first, and clearing them here would lose what a retry needs. It requires the environment lock to be held by opID.
 func (s *Store) ClearIngress(ctx context.Context, opID string) error {
 	tx, err := s.begin(ctx)
 	if err != nil {

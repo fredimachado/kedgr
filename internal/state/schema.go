@@ -25,6 +25,8 @@ const bootstrapSchema = `
  CREATE TABLE IF NOT EXISTS ingress_access_intents (environment TEXT NOT NULL, hostname TEXT NOT NULL, app TEXT NOT NULL, role TEXT NOT NULL, policy TEXT NOT NULL, PRIMARY KEY(environment, hostname));
  CREATE TABLE IF NOT EXISTS ingress_access_apps (environment TEXT NOT NULL, hostname TEXT NOT NULL, app TEXT NOT NULL, role TEXT NOT NULL, account_id TEXT NOT NULL, app_id TEXT NOT NULL, policy TEXT NOT NULL, policy_id TEXT NOT NULL, audience TEXT NOT NULL, team_name TEXT NOT NULL, session TEXT NOT NULL, created INTEGER NOT NULL CHECK(created IN (0,1)), PRIMARY KEY(environment, hostname));
  CREATE TABLE IF NOT EXISTS ingress_access_policies (environment TEXT NOT NULL, account_id TEXT NOT NULL, name TEXT NOT NULL, policy_id TEXT NOT NULL, created INTEGER NOT NULL CHECK(created IN (0,1)), PRIMARY KEY(environment, name));
+ CREATE TABLE IF NOT EXISTS ingress_access_revocations ` + accessRevocationsTable + `;
+ CREATE TABLE IF NOT EXISTS ingress_access_guards ` + accessGuardsTable + `;
  CREATE TABLE IF NOT EXISTS checks (environment TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL, since INTEGER NOT NULL, notified_state TEXT NOT NULL, notified INTEGER NOT NULL, incident_state TEXT NOT NULL DEFAULT '', incident_started INTEGER NOT NULL DEFAULT 0, incident_delivered INTEGER NOT NULL DEFAULT 0, summary_state TEXT NOT NULL DEFAULT '', summary_started INTEGER NOT NULL DEFAULT 0, summary_ended INTEGER NOT NULL DEFAULT 0, summary_count INTEGER NOT NULL DEFAULT 0, delivered_keys TEXT NOT NULL DEFAULT '[]', PRIMARY KEY(environment, name));
  CREATE TABLE IF NOT EXISTS job_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, environment TEXT NOT NULL, job TEXT NOT NULL, app TEXT NOT NULL, trigger TEXT NOT NULL, scheduled INTEGER NOT NULL, started INTEGER NOT NULL, finished INTEGER NOT NULL, status TEXT NOT NULL, exit_code INTEGER, detail TEXT NOT NULL, container TEXT NOT NULL, output_sealed BLOB);
  CREATE UNIQUE INDEX IF NOT EXISTS job_runs_occurrence ON job_runs(environment, job, scheduled) WHERE scheduled <> 0;
@@ -151,6 +153,30 @@ const acceptedPublicPortsTable = `(exposure TEXT PRIMARY KEY NOT NULL CHECK (len
 // The active secret value stays encrypted in secrets; metadata blobs hold only non-secret canonical JSON.
 const cloudflareCredentialsTable = `(env TEXT PRIMARY KEY NOT NULL, secret_name TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision > 0), attempt_id TEXT NOT NULL, current_metadata BLOB, previous_metadata BLOB)`
 
+// The Cloudflare identifiers of the two tables below, as internal/cloudflare accepts them: an account or application ID
+// is 1 to 64 letters, digits and dashes. The pinned SQLite's length() and GLOB stop at a NUL, so each text is also
+// checked to hold as many bytes as characters.
+const (
+	accountIDCheck   = ` CHECK (typeof(account_id)='text' AND length(account_id) BETWEEN 1 AND 64 AND length(CAST(account_id AS BLOB))=length(account_id) AND account_id NOT GLOB '*[^0-9A-Za-z-]*')`
+	environmentCheck = ` CHECK (typeof(environment)='text' AND environment<>'')`
+)
+
+// accessRevocationsTable holds the Access applications whose tokens Kedgr still has to revoke. A row is written before
+// the Cloudflare write that removes a member's access, and goes once Cloudflare accepted the revocation or the
+// application is gone.
+const accessRevocationsTable = `(environment TEXT NOT NULL, account_id TEXT NOT NULL, app_id TEXT NOT NULL, PRIMARY KEY(environment, account_id, app_id),` +
+	environmentCheck + `,` + accountIDCheck + `,` +
+	` CHECK (typeof(app_id)='text' AND length(app_id) BETWEEN 1 AND 64 AND length(CAST(app_id AS BLOB))=length(app_id) AND app_id NOT GLOB '*[^0-9A-Za-z-]*'))`
+
+// accessGuardsTable holds the team and audience of the Access guard Kedgr put on a hostname's rule of one tunnel. It
+// outlives the hostname's application row, because a released rule keeps its guard.
+const accessGuardsTable = `(environment TEXT NOT NULL, account_id TEXT NOT NULL, tunnel_id TEXT NOT NULL, hostname TEXT NOT NULL, team_name TEXT NOT NULL, audience TEXT NOT NULL, PRIMARY KEY(environment, account_id, tunnel_id, hostname),` +
+	environmentCheck + `,` + accountIDCheck + `,` +
+	` CHECK (typeof(tunnel_id)='text' AND length(tunnel_id) BETWEEN 1 AND 64 AND length(CAST(tunnel_id AS BLOB))=length(tunnel_id) AND tunnel_id NOT GLOB '*[^0-9A-Za-z-]*'),` +
+	` CHECK (typeof(hostname)='text' AND length(hostname) BETWEEN 1 AND 253 AND length(CAST(hostname AS BLOB))=length(hostname) AND hostname NOT GLOB '*[^0-9a-z.-]*'),` +
+	` CHECK (typeof(team_name)='text' AND length(team_name) BETWEEN 1 AND 63 AND length(CAST(team_name AS BLOB))=length(team_name) AND team_name NOT GLOB '*[^0-9a-z-]*'),` +
+	` CHECK (typeof(audience)='text' AND length(audience) BETWEEN 1 AND 64 AND length(CAST(audience AS BLOB))=length(audience) AND audience NOT GLOB '*[^!-~]*'))`
+
 // decisionColumn holds the sealed digest of an approval's plan before redaction, or NULL when the agent that held the
 // approval kept none. A SHA-256 is 32 bytes and a sealed one is longer, so a digest in the clear is refused.
 const decisionColumn = `decision_sealed BLOB CHECK (decision_sealed IS NULL OR (typeof(decision_sealed)='blob' AND length(decision_sealed)>32))`
@@ -188,6 +214,7 @@ var schemaSteps = [...]schemaStep{
 	35: {}, // The cloudflare_credentials table is created by the unconditional bootstrap DDL.
 	36: {apply: schema36, existingOnly: true},
 	37: {apply: schema37, existingOnly: true},
+	38: {}, // The ingress_access_revocations and ingress_access_guards tables are created by the unconditional bootstrap DDL.
 }
 
 const schemaVersion = len(schemaSteps) - 1

@@ -293,6 +293,74 @@ func TestAccessStateSeparatesEnvironments(t *testing.T) {
 	ours()
 }
 
+// TestAccessRevocationState checks that owed revocations are recorded together by the lock holder only, once however often
+// they are asked for, forgotten by their exact key, and still there after a restart and in a snapshot.
+func TestAccessRevocationState(t *testing.T) {
+	s, dir, key := testStore(t)
+	ctx := t.Context()
+	want := func(rows ...AccessRevocation) {
+		t.Helper()
+		if got, err := s.AccessRevocations(ctx); err != nil || !slices.Equal(got, rows) {
+			t.Fatalf("revocations = %+v, error %v, want %+v", got, err, rows)
+		}
+	}
+	a, b, elsewhere := AccessRevocation{"acct", "app-a"}, AccessRevocation{"acct", "app-b"}, AccessRevocation{"acct-2", "app-a"}
+	if err := s.RequireAccessRevocations(ctx, "missing", []AccessRevocation{a}); !errors.Is(err, ErrConflict) {
+		t.Errorf("recording without the lock: error %v, want ErrConflict", err)
+	}
+	op := openIngressOp(t, s, "apply")
+	for _, bad := range []AccessRevocation{{"", "app-a"}, {"acct", ""}, {"acct", "app/a"}, {"acct", "app\x00a"}, {"acct", strings.Repeat("a", 65)}} {
+		if err := s.RequireAccessRevocations(ctx, op.ID, []AccessRevocation{a, bad}); err == nil {
+			t.Errorf("revocation %q accepted", bad)
+		}
+	}
+	want()
+	for range 2 {
+		if err := s.RequireAccessRevocations(ctx, op.ID, []AccessRevocation{elsewhere, b, a}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want(a, b, elsewhere)
+	if err := s.CompleteAccessRevocation(ctx, "missing", a); !errors.Is(err, ErrConflict) {
+		t.Errorf("completing without the lock: error %v, want ErrConflict", err)
+	}
+	for range 2 {
+		if err := s.CompleteAccessRevocation(ctx, op.ID, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want(b, elsewhere)
+	copied := filepath.Join(t.TempDir(), "snapshot.db")
+	if _, err := s.Snapshot(ctx, copied); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM ingress_access_revocations WHERE environment='test'`).Scan(&n); err != nil || n != 2 {
+		t.Errorf("snapshot holds %d revocations, error %v, want 2", n, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range []string{"other", "test"} {
+		if s, err = Open(dir, key, env); err != nil {
+			t.Fatal(err)
+		}
+		if env == "other" {
+			want()
+		} else {
+			want(b, elsewhere)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // A publication that turns a public hostname protected records the protected intent before its Access writes. When it
 // fails before any application exists, the intent outlives the operation and a restart even though the previous public
 // route row still stands.
@@ -845,6 +913,16 @@ func TestAccessOutstandingSharedAcrossClearIngressInstallDetachAndStatus(t *test
 			},
 			wantBlock: true,
 			wantSum:   "1 Access application, 1 Access policy",
+		},
+		{
+			name: "owed token revocations alone block all operations consistently",
+			seed: func(t *testing.T, s *Store, opID string) {
+				if err := s.RequireAccessRevocations(ctx, opID, []AccessRevocation{{"acct-1", "app-1"}, {"acct-1", "app-2"}}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantBlock: true,
+			wantSum:   "2 Access token revocations",
 		},
 	}
 
