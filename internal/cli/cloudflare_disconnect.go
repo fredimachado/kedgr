@@ -188,10 +188,7 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "failed", "", cloudflareOutcome{Installed: true}), err
 	}
 	if len(existing) > 0 {
-		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "unfinished_attempt",
-				"run kedgr cloudflare disconnect --context "+wantConfirm+" --resume to reconcile the unfinished operation",
-				cloudflareOutcome{Installed: true}),
-			errors.New("an unfinished Cloudflare credential attempt exists for this environment; run with --resume first")
+		return refuseUnfinishedCloudflareAttempt(plan, target, existing[0], cloudflareOutcome{Installed: true})
 	}
 
 	secrets := []string{target.agent.Token, f.confirm}
@@ -614,6 +611,9 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 				finishedRetirement = true
 				continue
 			}
+			if !isDisconnectAttempt(a) {
+				return refuseUnfinishedCloudflareAttempt(plan, target, a, cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: freshStatus.Previous != nil})
+			}
 			if freshStatus.Previous != nil {
 				if bindErr := checkAttemptRetirementBinding(freshStatus, &a); bindErr != nil {
 					return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
@@ -625,10 +625,7 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 				retireAttempt = &cp
 			}
 		default:
-			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "unfinished_attempt",
-					"reconcile the unfinished connect or rotate attempt first",
-					cloudflareOutcome{Installed: freshStatus.Current != nil}),
-				errors.New("an unfinished non-disconnect Cloudflare attempt exists for this environment")
+			return refuseUnfinishedCloudflareAttempt(plan, target, a, cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: freshStatus.Previous != nil})
 		}
 	}
 
@@ -657,6 +654,14 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 		Installed: freshStatus.Current != nil,
 		Confirmed: freshStatus.Current != nil && allCloudflareChecksOK(freshStatus.Checks),
 	}, nil
+}
+
+// refuseUnfinishedCloudflareAttempt names the command that settles attempt, because only the command of the attempt's
+// own action does. The attempt stays as it is.
+func refuseUnfinishedCloudflareAttempt(plan cloudflarePlan, target cloudflareTarget, attempt cloudflareAttempt, established cloudflareOutcome) (cloudflarePlan, cloudflareOutcome, error) {
+	cmd := attemptResumeCommand(attempt, target.agent.Project+"/"+target.agent.Env+givenConfig(target.selection.location))
+	return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "unfinished_attempt", "run "+cmd+" to reconcile the unfinished operation", established),
+		fmt.Errorf("an unfinished Cloudflare credential attempt exists for this environment; run %s first", cmd)
 }
 
 func safeCloudflareDependencies(deps []string) []string {

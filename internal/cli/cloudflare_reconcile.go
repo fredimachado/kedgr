@@ -48,23 +48,16 @@ func isRotationAttempt(a cloudflareAttempt) bool {
 }
 
 func attemptResumeCommand(a cloudflareAttempt, wantConfirm string) string {
-	if isDisconnectAttempt(a) {
-		return "kedgr cloudflare disconnect --context " + wantConfirm + " --resume"
-	}
-	if isRotationAttempt(a) {
-		return "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
-	}
-	return "kedgr cloudflare connect --context " + wantConfirm + " --resume"
+	return attemptBaseCommand(a) + " --context " + wantConfirm + " --resume"
 }
 
 func attemptBaseCommand(a cloudflareAttempt) string {
-	if isDisconnectAttempt(a) {
-		return "kedgr cloudflare disconnect"
-	}
-	if isRotationAttempt(a) {
-		return "kedgr cloudflare rotate"
-	}
-	return "kedgr cloudflare connect"
+	return "kedgr cloudflare " + resumeCmdForAttempt(a)
+}
+
+// cloudflareFreshCredentialStep is the next step after an unused candidate token is deleted.
+func cloudflareFreshCredentialStep(baseCmd string, target cloudflareTarget) string {
+	return "run " + baseCmd + " --context " + target.agent.Project + "/" + target.agent.Env + givenConfig(target.selection.location) + " to create and install a fresh credential"
 }
 
 func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareTarget, attempt cloudflareAttempt, f cloudflareFlags, out, errout io.Writer) (cloudflareOutcome, error) {
@@ -534,7 +527,7 @@ func reconcileCloudflareOrphan(
 	return cloudflareOutcome{
 		State:    "cleaned",
 		Action:   "cleanup",
-		Recovery: "run " + baseCmd + " to create and install a fresh credential",
+		Recovery: cloudflareFreshCredentialStep(baseCmd, target),
 	}, nil
 }
 
@@ -844,9 +837,6 @@ func formatCloudflareResumeOutcome(out io.Writer, plan cloudflarePlan, outcome c
 			fmt.Fprintf(out, "No unfinished Cloudflare connection attempts for %s/%s.\n", plan.Project, plan.Environment)
 			return
 		}
-	case "cleaned":
-		fmt.Fprintln(out, "Deleted unused Cloudflare candidate token. Run kedgr cloudflare connect to create and install a fresh credential.")
-		return
 	case "closed":
 		fmt.Fprintln(out, "Closed unfinished Cloudflare attempt without deleting any provider token.")
 		if outcome.Recovery != "" {

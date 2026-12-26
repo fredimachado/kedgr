@@ -310,7 +310,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		return cloudflareOutcome{
 			State:    "cleaned",
 			Action:   "cleanup",
-			Recovery: "run kedgr cloudflare connect to create and install a fresh credential",
+			Recovery: cloudflareFreshCredentialStep("kedgr cloudflare connect", target),
 		}, nil
 	}
 
@@ -961,7 +961,8 @@ func writeCloudflareConnectOutcomeText(out io.Writer, plan cloudflarePlan, outco
 			fmt.Fprintln(out, s.paint(toneOK, "Cloudflare connected. Ingress resources were unchanged."))
 		}
 	case "cleaned":
-		fmt.Fprintln(out, "Deleted unused Cloudflare candidate token. Run kedgr cloudflare connect to create and install a fresh credential.")
+		fmt.Fprintln(out, "Deleted unused Cloudflare candidate token.")
+		fmt.Fprintf(out, "Recovery: %s\n", terminalSafe(outcome.Recovery))
 	case "retirement_pending":
 		writeCloudflareRetirementPendingText(out, outcome)
 	default:

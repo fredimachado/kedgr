@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -899,5 +901,113 @@ func TestCloudflareDisconnectPreviewsCredentialAndDependenciesBeforeRefusal(t *t
 	if len(agent.secretDeletes) != 0 || len(agent.secretPosts) != 0 || len(fake.Calls()[beforeCalls:]) != 0 {
 		t.Fatalf("blocked disconnect sent mutations: deletes=%d posts=%d cf=%d",
 			len(agent.secretDeletes), len(agent.secretPosts), len(fake.Calls()[beforeCalls:]))
+	}
+}
+
+func TestCloudflareDisconnectNamesTheCommandThatSettlesTheAttempt(t *testing.T) {
+	const goneTokenID = "0123456789abcdef0123456789abcd01"
+	settlers := map[string]func([]string, io.Writer, io.Writer) int{
+		"connect": runCloudflareConnect,
+		"rotate":  runCloudflareRotate,
+	}
+	cases := []struct {
+		name, action, phase, command string
+		// ownResume marks an attempt that disconnect --resume settles itself.
+		ownResume, runCommand bool
+	}{
+		{name: "approved retirement of a rotation", action: "rotate", phase: cloudflareAttemptPhaseRetireHeld, command: "rotate", runCommand: true},
+		{name: "approved retirement of a connect replacement", action: "replace", phase: cloudflareAttemptPhaseRetireHeld, command: "connect", runCommand: true},
+		{name: "uncertain connect creation", action: "create", phase: cloudflareAttemptPhaseUncertain, command: "connect"},
+		{name: "uncertain rotation creation", action: "rotate", phase: cloudflareAttemptPhaseUncertain, command: "rotate"},
+		{name: "unfinished disconnect", action: "disconnect", phase: cloudflareAttemptPhaseDetaching, command: "disconnect", ownResume: true},
+	}
+	for _, tc := range cases {
+		for _, explicitConfig := range []bool{true, false} {
+			name := tc.name + ", KEDGR_CONFIG"
+			if explicitConfig {
+				name = tc.name + ", --config"
+			}
+			t.Run(name, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				cfg, fake, accountID, zoneID, curTokID, policy := rotateFixture(t, agent)
+				agent.credential.Dependencies = nil
+				agent.credential.RequiredZoneIDs = nil
+				agent.credential.Revision = 3
+				_, dir, attempt, _ := reconcileAttemptFixture(t, agent, cfg, accountID, zoneID)
+				attempt.Action = tc.action
+				attempt.Phase = tc.phase
+				attempt.Policy = policy
+				attempt.TokenID = curTokID
+				if tc.phase == cloudflareAttemptPhaseRetireHeld {
+					attempt.PreviousTokenID = goneTokenID
+					attempt.DeletedTokenID = goneTokenID
+					attempt.RetireApprovalID = "61616161616161616161616161616161"
+				}
+				if err := writeCloudflareAttempt(dir, attempt); err != nil {
+					t.Fatal(err)
+				}
+				path := filepath.Join(dir, attempt.ID+".json")
+				saved, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				target := []string{"--context", "shop/prod"}
+				selected := " --context shop/prod"
+				if explicitConfig {
+					target = append(target, "--config", cfg)
+					selected += ` --config "` + cfg + `"`
+				}
+				with := func(extra ...string) []string { return append(append([]string(nil), target...), extra...) }
+				command := "kedgr cloudflare " + tc.command + selected + " --resume"
+				recovery := "run " + command + " to reconcile the unfinished operation"
+				refusal := "an unfinished Cloudflare credential attempt exists for this environment; run " + command + " first\n"
+
+				invocations := [][]string{with("--confirm", "shop/prod")}
+				if !tc.ownResume {
+					invocations = append(invocations, with("--resume"))
+				}
+				beforeCalls := len(fake.Calls())
+				for _, args := range invocations {
+					var out, errs bytes.Buffer
+					code := runCloudflareDisconnect(append(args, "--json"), &out, &errs)
+					var doc cloudflareConnectOutcomeJSON
+					if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+						t.Fatalf("%v: decode %q: %v (err=%q)", args, out.String(), err, errs.String())
+					}
+					if code != 1 || doc.OutcomeState != "unfinished_attempt" || doc.RecoveryGuidance != recovery || errs.String() != refusal {
+						t.Fatalf("%v: exit=%d state=%q recovery=%q err=%q, want 1, unfinished_attempt, %q, %q",
+							args, code, doc.OutcomeState, doc.RecoveryGuidance, errs.String(), recovery, refusal)
+					}
+
+					out.Reset()
+					errs.Reset()
+					code = runCloudflareDisconnect(args, &out, &errs)
+					if code != 1 || !strings.HasSuffix(out.String(), "Recovery: "+recovery+"\n") || errs.String() != refusal {
+						t.Fatalf("%v text: exit=%d out=%q err=%q", args, code, out.String(), errs.String())
+					}
+				}
+				if after, err := os.ReadFile(path); err != nil || !bytes.Equal(after, saved) {
+					t.Fatalf("attempt changed: err=%v\n%s", err, after)
+				}
+				if len(agent.secretDeletes) != 0 || len(agent.secretPosts) != 0 || len(fake.Calls()) != beforeCalls {
+					t.Fatalf("refusal mutated: deletes=%d posts=%d provider=%+v", len(agent.secretDeletes), len(agent.secretPosts), fake.Calls()[beforeCalls:])
+				}
+				if !tc.runCommand {
+					return
+				}
+
+				var out, errs bytes.Buffer
+				if code := settlers[tc.command](with("--resume"), &out, &errs); code != 0 {
+					t.Fatalf("%s exit=%d out=%q err=%q", command, code, out.String(), errs.String())
+				}
+				out.Reset()
+				errs.Reset()
+				code := runCloudflareDisconnect(with("--confirm", "shop/prod"), &out, &errs)
+				if code != 0 || !strings.Contains(out.String(), "Disconnected managed Cloudflare credential for shop/prod.") {
+					t.Fatalf("disconnect after %s: exit=%d out=%q err=%q", command, code, out.String(), errs.String())
+				}
+			})
+		}
 	}
 }

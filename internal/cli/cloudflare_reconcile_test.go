@@ -557,8 +557,20 @@ func TestConnectHeldAndLostTransfer(t *testing.T) {
 		}
 	})
 
-	for _, terminal := range []string{"rejected", "expired"} {
-		t.Run("terminal "+terminal+" approval confirms agent state then cleans up proven orphan", func(t *testing.T) {
+	// The next step selects the environment, and the configuration when --config did, so it can be run as printed.
+	cleanups := []struct {
+		name, approval, command        string
+		explicitConfig, asJSON, unsent bool
+	}{
+		{name: "rejected approval, --config, JSON", approval: "rejected", command: "connect", explicitConfig: true, asJSON: true},
+		{name: "expired approval, --config, text", approval: "expired", command: "connect", explicitConfig: true},
+		{name: "rejected approval, KEDGR_CONFIG, text", approval: "rejected", command: "connect"},
+		{name: "expired approval, KEDGR_CONFIG, JSON", approval: "expired", command: "connect", asJSON: true},
+		{name: "candidate never sent", command: "connect", explicitConfig: true, asJSON: true, unsent: true},
+		{name: "rotation candidate", approval: "rejected", command: "rotate", explicitConfig: true, asJSON: true},
+	}
+	for _, tc := range cleanups {
+		t.Run("terminal approval or unused candidate cleans up proven orphan: "+tc.name, func(t *testing.T) {
 			agent := newFakeConnectAgent(t, "shop", "prod")
 			cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
 				f.AddAccount("acct-shop", "Shop").AddZone("example.com")
@@ -573,31 +585,66 @@ func TestConnectHeldAndLostTransfer(t *testing.T) {
 				Policies:      policies,
 			})
 			attempt.TokenID = tokID
-			attempt.Phase = cloudflareAttemptPhaseHeld
-			attempt.ApprovalID = approvalID
+			if tc.command == "rotate" {
+				attempt.Action = "rotate"
+			}
+			if tc.unsent {
+				attempt.Phase = cloudflareAttemptPhaseCreated
+			} else {
+				attempt.Phase = cloudflareAttemptPhaseHeld
+				attempt.ApprovalID = approvalID
+				agent.approvals = []api.ApprovalInfo{{
+					ID:      approvalID,
+					Status:  tc.approval,
+					Plan:    makeApprovalPlanJSON(t, attempt, tokID),
+					Created: attempt.StartedAt,
+					Expires: attempt.StartedAt.Add(time.Hour),
+				}}
+			}
 			if err := writeCloudflareAttempt(dir, attempt); err != nil {
 				t.Fatal(err)
 			}
-			agent.approvals = []api.ApprovalInfo{{
-				ID:      approvalID,
-				Status:  terminal,
-				Plan:    makeApprovalPlanJSON(t, attempt, tokID),
-				Created: attempt.StartedAt,
-				Expires: attempt.StartedAt.Add(time.Hour),
-			}}
+
+			args := []string{"--context", "shop/prod", "--resume", "--confirm", "shop/prod"}
+			selected := " --context shop/prod"
+			if tc.explicitConfig {
+				args = append(args, "--config", cfg)
+				selected += ` --config "` + cfg + `"`
+			} else {
+				t.Setenv("KEDGR_CONFIG", cfg)
+			}
+			if tc.asJSON {
+				args = append(args, "--json")
+			}
+			run := runCloudflareConnect
+			if tc.command == "rotate" {
+				run = runCloudflareRotate
+			}
 
 			beforeCalls := len(fake.Calls())
 			var out, errs bytes.Buffer
-			code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+			code := run(args, &out, &errs)
 			if code != 0 {
-				t.Fatalf("%s resume exit=%d, want 0 (out=%q err=%q)", terminal, code, out.String(), errs.String())
+				t.Fatalf("resume exit=%d, want 0 (out=%q err=%q)", code, out.String(), errs.String())
 			}
 			if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 || deletes[0] != tokID {
-				t.Fatalf("%s resume deleted=%v, want [%s]", terminal, deletes, tokID)
+				t.Fatalf("resume deleted=%v, want [%s]", deletes, tokID)
 			}
 			remaining, err := readCloudflareAttempts(dir, attempt.TargetKey)
 			if err != nil || len(remaining) != 0 {
-				t.Fatalf("%s resume did not remove completed attempt: %+v err=%v", terminal, remaining, err)
+				t.Fatalf("resume did not remove completed attempt: %+v err=%v", remaining, err)
+			}
+			want := "run kedgr cloudflare " + tc.command + selected + " to create and install a fresh credential"
+			if tc.asJSON {
+				var doc cloudflareConnectOutcomeJSON
+				if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+					t.Fatalf("decode %q: %v", out.String(), err)
+				}
+				if doc.OutcomeState != "cleaned" || doc.RecoveryGuidance != want {
+					t.Fatalf("state=%q recovery=%q, want cleaned and %q", doc.OutcomeState, doc.RecoveryGuidance, want)
+				}
+			} else if wantText := "Deleted unused Cloudflare candidate token.\nRecovery: " + want + "\n"; out.String() != wantText {
+				t.Fatalf("text=%q, want %q", out.String(), wantText)
 			}
 		})
 	}
