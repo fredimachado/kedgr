@@ -199,14 +199,19 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		if st.Previous != nil {
 			prevID = st.Previous.ID
 		}
+		// Only disconnect --resume retires a detached credential.
+		command := "rotate"
+		if st.Mode == "pending" {
+			command = "disconnect"
+		}
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "retirement_pending",
-				fmt.Sprintf("run kedgr cloudflare rotate --context %s --resume (or --mark-retired %s if already deleted)", wantConfirm, prevID),
+				cloudflareRetireStep(command, target, prevID),
 				cloudflareOutcome{Installed: st.Current != nil, RetirementPending: true}),
-			errors.New("a previous Cloudflare credential retirement is pending; run kedgr cloudflare rotate --resume")
+			fmt.Errorf("a previous Cloudflare credential retirement is pending; run kedgr cloudflare %s%s --resume", command, cloudflareSelectors(target))
 	}
 	if st.Mode != "managed" || st.Current == nil {
-		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare connect --context "+wantConfirm, cloudflareOutcome{}),
-			errors.New("environment does not have an active managed Cloudflare credential; run kedgr cloudflare connect")
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare connect"+cloudflareSelectors(target), cloudflareOutcome{}),
+			fmt.Errorf("environment does not have an active managed Cloudflare credential; run kedgr cloudflare connect%s", cloudflareSelectors(target))
 	}
 	cur := st.Current
 	if !cloudflare.ValidResourceID(cur.ID) || !cloudflare.ValidResourceID(cur.AccountID) {
@@ -239,13 +244,13 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 
 	// Step 2: Verify selected account accessibility and recorded resource consistency with agent dependencies.
 	if st.AppliedAccountID != "" && st.AppliedAccountID != cur.AccountID {
-		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare connect --context "+wantConfirm, cloudflareOutcome{}),
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare connect"+cloudflareSelectors(target), cloudflareOutcome{}),
 			errors.New("managed credential account conflicts with applied ingress account")
 	}
 	for _, reqZ := range st.RequiredZoneIDs {
 		if !slices.Contains(cur.ZoneIDs, reqZ) {
-			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare connect --context "+wantConfirm, cloudflareOutcome{}),
-				errors.New("applied ingress requires a zone outside the current credential policy; run kedgr cloudflare connect for a policy change")
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare connect"+cloudflareSelectors(target), cloudflareOutcome{}),
+				fmt.Errorf("applied ingress requires a zone outside the current credential policy; run kedgr cloudflare connect%s for a policy change", cloudflareSelectors(target))
 		}
 	}
 
@@ -291,8 +296,8 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		}
 		for _, zID := range cur.ZoneIDs {
 			if !zoneSet[zID] {
-				return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare connect --context "+wantConfirm, cloudflareOutcome{}),
-					errors.New("recorded Cloudflare zone is no longer accessible in this account; run kedgr cloudflare connect for a policy change")
+				return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare connect"+cloudflareSelectors(target), cloudflareOutcome{}),
+					fmt.Errorf("recorded Cloudflare zone is no longer accessible in this account; run kedgr cloudflare connect%s for a policy change", cloudflareSelectors(target))
 			}
 		}
 	}
@@ -306,7 +311,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	authorizedAdditional := false
 	if len(missingScopes) > 0 {
 		if !cloudflareCanIncrementalAuthorize(f, out) {
-			recovery, scopeErr := cloudflareMissingScopeGuidance("rotate", wantConfirm, missingScopes)
+			recovery, scopeErr := cloudflareMissingScopeGuidance("rotate", cloudflareSelectors(target), missingScopes)
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", recovery, cloudflareOutcome{}), scopeErr
 		}
 		fmt.Fprintf(out, "Rotate managed Cloudflare credential for %s:\n", terminalSafe(wantConfirm))
@@ -325,8 +330,8 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "unconfirmed", "", cloudflareOutcome{}),
 				errors.New("Cloudflare rotation cancelled") //nolint:staticcheck // Cloudflare is a proper name.
 		}
-		if authErr := authorizeAdditionalCloudflareScopes(ctx, mgr, grant.Scopes, missingScopes, f, out, errout); authErr != nil {
-			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "run kedgr cloudflare rotate --context "+wantConfirm+" again to authorize the required permissions", cloudflareOutcome{}), authErr
+		if authErr := authorizeAdditionalCloudflareScopes(ctx, mgr, cloudflareSelectors(target), grant.Scopes, missingScopes, f, out, errout); authErr != nil {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "run kedgr cloudflare rotate"+cloudflareSelectors(target)+" again to authorize the required permissions", cloudflareOutcome{}), authErr
 		}
 		grant, err = mgr.Access(ctx)
 		if err != nil {
@@ -359,15 +364,15 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 			errors.New(redactCloudflareText("resolve Cloudflare rotation policy: "+err.Error(), secrets...))
 	}
 	if !reproduced.Equal(cur.Policy) {
-		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare connect --context "+wantConfirm, cloudflareOutcome{}),
-			errors.New("recorded Cloudflare policy differs from current permission requirements; run kedgr cloudflare connect for a policy change")
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare connect"+cloudflareSelectors(target), cloudflareOutcome{}),
+			fmt.Errorf("recorded Cloudflare policy differs from current permission requirements; run kedgr cloudflare connect%s for a policy change", cloudflareSelectors(target))
 	}
 	plan.Policy = reproduced
 	plan.accessPermissions = reproduced.HasAccessPermissions(groups)
 	plan.ExpiresAt = nil
 
 	if len(missingScopes) > 0 && !cloudflareCanIncrementalAuthorize(f, out) {
-		recovery, scopeErr := cloudflareMissingScopeGuidance("rotate", wantConfirm, missingScopes)
+		recovery, scopeErr := cloudflareMissingScopeGuidance("rotate", cloudflareSelectors(target), missingScopes)
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", recovery, cloudflareOutcome{}), scopeErr
 	}
 
@@ -449,16 +454,16 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 		!sameSortedStrings(freshStatus.Dependencies, st.Dependencies) ||
 		!sameSortedStrings(freshStatus.RequiredZoneIDs, st.RequiredZoneIDs) {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "", cloudflareOutcome{}),
-			errors.New("environment credential state changed after confirmation; review and run kedgr cloudflare rotate again")
+			fmt.Errorf("environment credential state changed after confirmation; review and run kedgr cloudflare rotate%s again", cloudflareSelectors(target))
 	}
 
 	if len(missingScopes) > 0 {
 		if !cloudflareCanIncrementalAuthorize(f, out) {
-			recovery, scopeErr := cloudflareMissingScopeGuidance("rotate", wantConfirm, missingScopes)
+			recovery, scopeErr := cloudflareMissingScopeGuidance("rotate", cloudflareSelectors(target), missingScopes)
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", recovery, cloudflareOutcome{}), scopeErr
 		}
-		if authErr := authorizeAdditionalCloudflareScopes(ctx, mgr, grant.Scopes, missingScopes, f, out, errout); authErr != nil {
-			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "run kedgr cloudflare rotate --context "+wantConfirm+" again to authorize the required permissions", cloudflareOutcome{}), authErr
+		if authErr := authorizeAdditionalCloudflareScopes(ctx, mgr, cloudflareSelectors(target), grant.Scopes, missingScopes, f, out, errout); authErr != nil {
+			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "run kedgr cloudflare rotate"+cloudflareSelectors(target)+" again to authorize the required permissions", cloudflareOutcome{}), authErr
 		}
 		grant, err = mgr.Access(ctx)
 		if err != nil {
@@ -474,7 +479,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	// Step 5: Reuse B6's issuance and single-request installation path.
 	attempt, installOutcome, installErr := issueAndInstallCloudflareCredential(ctx, rt, grant.AccessToken, agentHTTP, target, targetKey, attemptDir, cloudflareIssueRequest{
 		action:            "rotate",
-		resumeCmd:         "kedgr cloudflare rotate --context " + wantConfirm + " --resume",
+		resumeCmd:         "kedgr cloudflare rotate" + cloudflareSelectors(target) + " --resume",
 		secretName:        st.SecretName,
 		accountID:         cur.AccountID,
 		zoneIDs:           slices.Clone(cur.ZoneIDs),
@@ -494,7 +499,7 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 	postInstallStatus, err := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, st.SecretName)
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "retirement_pending",
-				"run kedgr cloudflare rotate --context "+wantConfirm+" --resume to retire previous credential",
+				"run kedgr cloudflare rotate"+cloudflareSelectors(target)+" --resume to retire previous credential",
 				cloudflareOutcome{Installed: true, RetirementPending: true}),
 			errors.New("replacement credential installed, but status re-read failed before retirement")
 	}
@@ -527,7 +532,7 @@ func resumeCloudflareRotation(ctx context.Context, target cloudflareTarget, f cl
 	freshStatus, err := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, target.status.SecretName)
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "uncertain",
-				"retry kedgr cloudflare rotate --context "+wantConfirm+" --resume when the agent is available",
+				"retry kedgr cloudflare rotate"+cloudflareSelectors(target)+" --resume when the agent is available",
 				cloudflareOutcome{}),
 			errors.New("Cloudflare credential status could not be confirmed") //nolint:staticcheck // Cloudflare is a proper name.
 	}
@@ -547,7 +552,7 @@ func resumeCloudflareRotation(ctx context.Context, target cloudflareTarget, f cl
 			}
 			if bindErr := checkAttemptRetirementBinding(freshStatus, &a); bindErr != nil {
 				return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "uncertain",
-						"inspect status and Cloudflare account before retrying kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+						"inspect status and Cloudflare account before retrying kedgr cloudflare rotate"+cloudflareSelectors(target)+" --resume",
 						cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: true}),
 					bindErr
 			}
@@ -568,7 +573,7 @@ func resumeCloudflareRotation(ctx context.Context, target cloudflareTarget, f cl
 				if freshStatus.Previous != nil {
 					if bindErr := checkAttemptRetirementBinding(freshStatus, &a); bindErr != nil {
 						return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "uncertain",
-								"inspect status and Cloudflare account before retrying kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+								"inspect status and Cloudflare account before retrying kedgr cloudflare rotate"+cloudflareSelectors(target)+" --resume",
 								cloudflareOutcome{Installed: true, RetirementPending: true}),
 							bindErr
 					}
@@ -578,7 +583,7 @@ func resumeCloudflareRotation(ctx context.Context, target cloudflareTarget, f cl
 					}
 					if wErr := cloudflareWriteAttempt(attemptDir, a); wErr != nil {
 						return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "retirement_pending",
-								"run kedgr cloudflare rotate --context "+wantConfirm+" --resume",
+								"run kedgr cloudflare rotate"+cloudflareSelectors(target)+" --resume",
 								cloudflareOutcome{Installed: true, RetirementPending: true}),
 							errors.New("record installed Cloudflare credential before retirement")
 					}
@@ -650,10 +655,10 @@ func retireCloudflareTokenForCmd(
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "retire", "failed", "", cloudflareOutcome{}), errors.New("agent target required")
 	}
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
-	resumeCmd := "kedgr cloudflare " + cmdName + " --context " + wantConfirm + " --resume"
+	resumeCmd := "kedgr cloudflare " + cmdName + cloudflareSelectors(target) + " --resume"
 	markRetiredCmd := resumeCmd
 	if cmdName == "connect" {
-		markRetiredCmd = "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
+		markRetiredCmd = "kedgr cloudflare rotate" + cloudflareSelectors(target) + " --resume"
 	}
 	if status.Previous == nil {
 		return plan, cloudflareOutcome{
@@ -1018,7 +1023,7 @@ func markCloudflareRetiredForCmd(
 			errors.New("invalid Cloudflare token ID for --mark-retired")
 	}
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
-	resumeCmd := "kedgr cloudflare " + cmdName + " --context " + wantConfirm + " --resume"
+	resumeCmd := "kedgr cloudflare " + cmdName + cloudflareSelectors(target) + " --resume"
 	if f.confirm != "" && f.confirm != wantConfirm {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "mark_retired", "refused", "", cloudflareOutcome{}),
 			fmt.Errorf("--confirm does not match selected target %s", wantConfirm)
@@ -1198,8 +1203,7 @@ func submitFinishRetirementForCmd(
 		cmdName = "rotate"
 	}
 	plan := baseRotatePlan(target)
-	wantConfirm := target.agent.Project + "/" + target.agent.Env
-	resumeCmd := "kedgr cloudflare " + cmdName + " --context " + wantConfirm + " --resume"
+	resumeCmd := "kedgr cloudflare " + cmdName + cloudflareSelectors(target) + " --resume"
 	action := "retire"
 	if markRetired {
 		action = "mark_retired"
@@ -1304,8 +1308,7 @@ func settleLostFinishRetirement(
 		cmdName = "rotate"
 	}
 	plan := baseRotatePlan(target)
-	wantConfirm := target.agent.Project + "/" + target.agent.Env
-	resumeCmd := "kedgr cloudflare " + cmdName + " --context " + wantConfirm + " --resume"
+	resumeCmd := "kedgr cloudflare " + cmdName + cloudflareSelectors(target) + " --resume"
 	fresh, err := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, status.SecretName)
 	if err == nil && fresh.Previous == nil && fresh.Revision > status.Revision {
 		if status.Current == nil || (fresh.Current != nil && fresh.Current.ID == status.Current.ID) {

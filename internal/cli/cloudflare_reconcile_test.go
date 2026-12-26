@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -557,8 +558,20 @@ func TestConnectHeldAndLostTransfer(t *testing.T) {
 		}
 	})
 
-	for _, terminal := range []string{"rejected", "expired"} {
-		t.Run("terminal "+terminal+" approval confirms agent state then cleans up proven orphan", func(t *testing.T) {
+	// The next step selects the environment, and the configuration when --config did, so it can be run as printed.
+	cleanups := []struct {
+		name, approval, command        string
+		explicitConfig, asJSON, unsent bool
+	}{
+		{name: "rejected approval, --config, JSON", approval: "rejected", command: "connect", explicitConfig: true, asJSON: true},
+		{name: "expired approval, --config, text", approval: "expired", command: "connect", explicitConfig: true},
+		{name: "rejected approval, KEDGR_CONFIG, text", approval: "rejected", command: "connect"},
+		{name: "expired approval, KEDGR_CONFIG, JSON", approval: "expired", command: "connect", asJSON: true},
+		{name: "candidate never sent", command: "connect", explicitConfig: true, asJSON: true, unsent: true},
+		{name: "rotation candidate", approval: "rejected", command: "rotate", explicitConfig: true, asJSON: true},
+	}
+	for _, tc := range cleanups {
+		t.Run("terminal approval or unused candidate cleans up proven orphan: "+tc.name, func(t *testing.T) {
 			agent := newFakeConnectAgent(t, "shop", "prod")
 			cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
 				f.AddAccount("acct-shop", "Shop").AddZone("example.com")
@@ -573,31 +586,66 @@ func TestConnectHeldAndLostTransfer(t *testing.T) {
 				Policies:      policies,
 			})
 			attempt.TokenID = tokID
-			attempt.Phase = cloudflareAttemptPhaseHeld
-			attempt.ApprovalID = approvalID
+			if tc.command == "rotate" {
+				attempt.Action = "rotate"
+			}
+			if tc.unsent {
+				attempt.Phase = cloudflareAttemptPhaseCreated
+			} else {
+				attempt.Phase = cloudflareAttemptPhaseHeld
+				attempt.ApprovalID = approvalID
+				agent.approvals = []api.ApprovalInfo{{
+					ID:      approvalID,
+					Status:  tc.approval,
+					Plan:    makeApprovalPlanJSON(t, attempt, tokID),
+					Created: attempt.StartedAt,
+					Expires: attempt.StartedAt.Add(time.Hour),
+				}}
+			}
 			if err := writeCloudflareAttempt(dir, attempt); err != nil {
 				t.Fatal(err)
 			}
-			agent.approvals = []api.ApprovalInfo{{
-				ID:      approvalID,
-				Status:  terminal,
-				Plan:    makeApprovalPlanJSON(t, attempt, tokID),
-				Created: attempt.StartedAt,
-				Expires: attempt.StartedAt.Add(time.Hour),
-			}}
+
+			args := []string{"--context", "shop/prod", "--resume", "--confirm", "shop/prod"}
+			selected := " --context shop/prod"
+			if tc.explicitConfig {
+				args = append(args, "--config", cfg)
+				selected += ` --config "` + cfg + `"`
+			} else {
+				t.Setenv("KEDGR_CONFIG", cfg)
+			}
+			if tc.asJSON {
+				args = append(args, "--json")
+			}
+			run := runCloudflareConnect
+			if tc.command == "rotate" {
+				run = runCloudflareRotate
+			}
 
 			beforeCalls := len(fake.Calls())
 			var out, errs bytes.Buffer
-			code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--resume", "--confirm", "shop/prod", "--json"}, &out, &errs)
+			code := run(args, &out, &errs)
 			if code != 0 {
-				t.Fatalf("%s resume exit=%d, want 0 (out=%q err=%q)", terminal, code, out.String(), errs.String())
+				t.Fatalf("resume exit=%d, want 0 (out=%q err=%q)", code, out.String(), errs.String())
 			}
 			if deletes := deletedTokenIDs(fake.Calls()[beforeCalls:]); len(deletes) != 1 || deletes[0] != tokID {
-				t.Fatalf("%s resume deleted=%v, want [%s]", terminal, deletes, tokID)
+				t.Fatalf("resume deleted=%v, want [%s]", deletes, tokID)
 			}
 			remaining, err := readCloudflareAttempts(dir, attempt.TargetKey)
 			if err != nil || len(remaining) != 0 {
-				t.Fatalf("%s resume did not remove completed attempt: %+v err=%v", terminal, remaining, err)
+				t.Fatalf("resume did not remove completed attempt: %+v err=%v", remaining, err)
+			}
+			want := "run kedgr cloudflare " + tc.command + selected + " to create and install a fresh credential"
+			if tc.asJSON {
+				var doc cloudflareConnectOutcomeJSON
+				if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+					t.Fatalf("decode %q: %v", out.String(), err)
+				}
+				if doc.OutcomeState != "cleaned" || doc.RecoveryGuidance != want {
+					t.Fatalf("state=%q recovery=%q, want cleaned and %q", doc.OutcomeState, doc.RecoveryGuidance, want)
+				}
+			} else if wantText := "Deleted unused Cloudflare candidate token.\nRecovery: " + want + "\n"; out.String() != wantText {
+				t.Fatalf("text=%q, want %q", out.String(), wantText)
 			}
 		})
 	}
@@ -2567,4 +2615,195 @@ func TestCloudflareCreate429And3xxCloseAttemptAndTransportCloseRequiresConfirmat
 			})
 		}
 	})
+}
+
+// A next step is run as printed, so each one selects the environment, and the configuration when --config did. The value
+// typed at a prompt or given to --confirm stays PROJECT/ENV.
+func TestCloudflarePrintedNextStepsSelectTheTarget(t *testing.T) {
+	const approvalID = "0123456789abcdef0123456789abcdef"
+	type fixture struct {
+		agent    *fakeConnectAgent
+		fake     *cftest.OAuthFake
+		dir      string
+		attempt  cloudflareAttempt
+		policies []cftest.TokenPolicy
+		token    func(id string) *api.CloudflareTokenMetadata
+	}
+	managed := func(f *fixture, previous bool) {
+		f.agent.credential = api.CloudflareCredentialStatus{
+			Project: "shop", Environment: "prod", Mode: "managed", SecretName: "CF_TOKEN", Revision: 2, AttemptID: f.attempt.ID,
+			Current: f.token("tok-new"),
+			Checks: []cloudflare.CapabilityCheck{
+				{Kind: "verify", ResourceID: "tok-new", State: "ok"},
+				{Kind: "tunnel", ResourceID: "acct-shop", State: "ok"},
+				{Kind: "zone", ResourceID: f.attempt.Policy.Policies[len(f.attempt.Policy.Policies)-1].Resource[len("com.cloudflare.api.account.zone."):], State: "ok"},
+			},
+		}
+		if previous {
+			f.agent.credential.Previous = f.token("tok-old")
+		}
+	}
+	pending := func(f *fixture) {
+		f.agent.credential = api.CloudflareCredentialStatus{
+			Project: "shop", Environment: "prod", Mode: "pending", SecretName: "CF_TOKEN", Revision: 2, AttemptID: f.attempt.ID,
+			Previous: f.token("tok-old"),
+		}
+	}
+	save := func(t *testing.T, f *fixture, action, phase string) {
+		t.Helper()
+		f.attempt.Action, f.attempt.Phase = action, phase
+		if err := writeCloudflareAttempt(f.dir, f.attempt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// In want, {sel} stands for the selectors.
+	cases := []struct {
+		name, command string
+		args          []string
+		prepare       func(*testing.T, *fixture)
+		want          []string
+	}{
+		{"disconnect, detached", "disconnect", nil, func(_ *testing.T, f *fixture) { pending(f) },
+			[]string{"run kedgr cloudflare disconnect{sel} --resume (add --mark-retired tok-old if already deleted)", "run kedgr cloudflare disconnect{sel} --resume\n"}},
+		{"disconnect, retirement pending", "disconnect", nil, func(_ *testing.T, f *fixture) { managed(f, true) },
+			[]string{"run kedgr cloudflare rotate{sel} --resume (or --mark-retired tok-old if already deleted)"}},
+		{"disconnect, approvals unreadable", "disconnect", nil, func(_ *testing.T, f *fixture) { managed(f, false); f.agent.approvalsErr = true },
+			[]string{"retry kedgr cloudflare disconnect{sel} when the agent approval inventory"}},
+		{"disconnect resume, approvals unreadable", "disconnect", []string{"--resume"},
+			func(t *testing.T, f *fixture) {
+				managed(f, false)
+				f.agent.approvalsErr = true
+				save(t, f, "disconnect", cloudflareAttemptPhaseDetaching)
+			},
+			[]string{"retry kedgr cloudflare disconnect{sel} --resume when the agent approval inventory"}},
+		{"rotate, retirement pending", "rotate", nil, func(_ *testing.T, f *fixture) { managed(f, true) },
+			[]string{"run kedgr cloudflare rotate{sel} --resume (or --mark-retired tok-old if already deleted)", "run kedgr cloudflare rotate{sel} --resume\n"}},
+		{"rotate, detached", "rotate", nil, func(_ *testing.T, f *fixture) { pending(f) },
+			[]string{"Recovery: run kedgr cloudflare disconnect{sel} --resume (add --mark-retired tok-old if already deleted)", "retirement is pending; run kedgr cloudflare disconnect{sel} --resume\n"}},
+		{"rotate, no credential", "rotate", nil, func(*testing.T, *fixture) {},
+			[]string{"Recovery: kedgr cloudflare connect{sel}\n", "run kedgr cloudflare connect{sel}\n"}},
+		{"rotate, unused candidate", "rotate", nil,
+			func(t *testing.T, f *fixture) {
+				managed(f, false)
+				if _, ok := f.fake.SeedAccountToken(cftest.SeedTokenFixture{AccountID: f.attempt.AccountID, Name: f.attempt.Name, ProvisionerID: f.attempt.ClientID, IssuedOn: f.attempt.StartedAt.Format(time.RFC3339), Policies: f.policies}); !ok {
+					t.Fatal("seed token failed")
+				}
+				save(t, f, "rotate", cloudflareAttemptPhaseCreated)
+			},
+			[]string{"run kedgr cloudflare rotate{sel} --resume --confirm shop/prod to delete"}},
+		{"rotate, unused candidate deleted", "rotate", []string{"--resume"},
+			func(t *testing.T, f *fixture) {
+				managed(f, false)
+				if _, ok := f.fake.SeedAccountToken(cftest.SeedTokenFixture{AccountID: f.attempt.AccountID, Name: f.attempt.Name, ProvisionerID: f.attempt.ClientID, IssuedOn: f.attempt.StartedAt.Format(time.RFC3339), Policies: f.policies}); !ok {
+					t.Fatal("seed token failed")
+				}
+				save(t, f, "rotate", cloudflareAttemptPhaseCreated)
+				confirm := cloudflareConfirmFunc
+				t.Cleanup(func() { cloudflareConfirmFunc = confirm })
+				cloudflareConfirmFunc = func(context.Context, io.Writer, string, string) (bool, error) { return true, nil }
+			},
+			[]string{"allows a later kedgr cloudflare rotate{sel} to create", "Recovery: run kedgr cloudflare rotate{sel} to create and install a fresh credential"}},
+		{"rotate, no token listed", "rotate", nil,
+			func(t *testing.T, f *fixture) {
+				managed(f, false)
+				save(t, f, "rotate", cloudflareAttemptPhaseUncertain)
+			},
+			[]string{"then run kedgr cloudflare rotate{sel} --resume --confirm shop/prod to close"}},
+		{"connect resume, closed", "connect", []string{"--resume", "--confirm", "shop/prod"},
+			func(t *testing.T, f *fixture) { save(t, f, "create", cloudflareAttemptPhaseUncertain) },
+			[]string{"before running kedgr cloudflare connect{sel} to create"}},
+		{"connect resume, approvals unreadable", "connect", []string{"--resume"},
+			func(t *testing.T, f *fixture) {
+				f.agent.approvalsErr = true
+				save(t, f, "create", cloudflareAttemptPhaseUncertain)
+			},
+			[]string{"retry kedgr cloudflare connect{sel} --resume when the agent approval inventory"}},
+		{"connect resume, approval waits", "connect", []string{"--resume"},
+			func(t *testing.T, f *fixture) {
+				f.attempt.TokenID, f.attempt.ApprovalID = "tok-new", approvalID
+				save(t, f, "create", cloudflareAttemptPhaseHeld)
+				f.agent.approvals = []api.ApprovalInfo{{ID: approvalID, Status: "pending", Plan: makeApprovalPlanJSON(t, f.attempt, "tok-new")}}
+			},
+			[]string{"approve " + approvalID + " and run kedgr cloudflare connect{sel} --resume"}},
+		{"connect resume, retirement pending", "connect", []string{"--resume"}, func(_ *testing.T, f *fixture) { managed(f, true) },
+			[]string{"run kedgr cloudflare rotate{sel} --resume"}},
+		{"connect resume, detached", "connect", []string{"--resume"}, func(_ *testing.T, f *fixture) { pending(f) },
+			[]string{"run kedgr cloudflare disconnect{sel} --resume"}},
+		{"connect resume, disconnect attempt", "connect", []string{"--resume"},
+			func(t *testing.T, f *fixture) { save(t, f, "disconnect", cloudflareAttemptPhaseDetaching) },
+			[]string{"run kedgr cloudflare disconnect{sel} --resume"}},
+		{"connect resume, rotation attempt", "connect", []string{"--resume"},
+			func(t *testing.T, f *fixture) { save(t, f, "rotate", cloudflareAttemptPhaseUncertain) },
+			[]string{"run kedgr cloudflare rotate{sel} --resume"}},
+		{"connect, retirement pending", "connect", []string{"--confirm", "shop/prod"}, func(_ *testing.T, f *fixture) { managed(f, true) },
+			[]string{"run kedgr cloudflare rotate{sel} --resume"}},
+		{"connect, disconnect attempt", "connect", []string{"--confirm", "shop/prod"},
+			func(t *testing.T, f *fixture) { save(t, f, "disconnect", cloudflareAttemptPhaseDetaching) },
+			[]string{"run kedgr cloudflare disconnect{sel} --resume"}},
+		{"connect, rotation attempt", "connect", []string{"--confirm", "shop/prod"},
+			func(t *testing.T, f *fixture) { save(t, f, "rotate", cloudflareAttemptPhaseUncertain) },
+			[]string{"run kedgr cloudflare rotate{sel} --resume"}},
+	}
+	commands := map[string]func([]string, io.Writer, io.Writer) int{
+		"connect": runCloudflareConnect, "rotate": runCloudflareRotate, "disconnect": runCloudflareDisconnect,
+	}
+	offered := regexp.MustCompile(`kedgr cloudflare (rotate|disconnect) [^
+]*?--resume \((or|add) --mark-retired (\S+) if already deleted\)`)
+	for _, tc := range cases {
+		for _, explicitConfig := range []bool{true, false} {
+			name := tc.name + ", KEDGR_CONFIG"
+			if explicitConfig {
+				name = tc.name + ", --config"
+			}
+			t.Run(name, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				cfg, fake, _ := connectFixture(t, agent, connectBaseManifest, func(f *cftest.OAuthFake) {
+					f.AddAccount("acct-shop", "Shop").AddZone("example.com")
+				})
+				t.Setenv("KEDGR_CONFIG", cfg)
+				zoneID := firstZoneID(t, fake, "acct-shop")
+				_, dir, attempt, policies := reconcileAttemptFixture(t, agent, cfg, "acct-shop", zoneID)
+				f := &fixture{agent: agent, fake: fake, dir: dir, attempt: attempt, policies: policies}
+				f.token = func(id string) *api.CloudflareTokenMetadata {
+					return &api.CloudflareTokenMetadata{ID: id, Name: id, AccountID: "acct-shop", ClientID: attempt.ClientID, ZoneIDs: []string{zoneID}, Policy: attempt.Policy, CreatedAt: attempt.StartedAt}
+				}
+				tc.prepare(t, f)
+
+				args := append([]string{"--context", "shop/prod"}, tc.args...)
+				selected := " --context shop/prod"
+				if explicitConfig {
+					args = append(args, "--config", cfg)
+					selected += ` --config "` + cfg + `"`
+				}
+				var out, errs bytes.Buffer
+				commands[tc.command](args, &out, &errs)
+				printed := out.String() + errs.String()
+				// The alternative a message offers passes the flag rules of its command: "add" keeps --resume, "or" replaces it.
+				if m := offered.FindStringSubmatch(printed); m != nil {
+					retire := []string{"--context", "shop/prod", "--config", cfg, "--mark-retired", m[3]}
+					if m[2] == "add" {
+						retire = append(retire, "--resume")
+					}
+					var retired, refused bytes.Buffer
+					if code := commands[m[1]](retire, &retired, &refused); code == 2 {
+						t.Errorf("%q: %s %v is refused: %s", m[0], m[1], retire, refused.String())
+					}
+				}
+				for _, want := range tc.want {
+					if want = strings.ReplaceAll(want, "{sel}", selected); !strings.Contains(printed, want) {
+						t.Errorf("missing %q in:\n%s", want, printed)
+					}
+				}
+			})
+		}
+	}
+}
+
+// inJSON returns s as it reads inside a JSON string, where the quotes and backslashes of a --config selector are escaped.
+func inJSON(s string) string {
+	data, err := json.Marshal(s)
+	if err != nil {
+		panic(err)
+	}
+	return string(data[1 : len(data)-1])
 }

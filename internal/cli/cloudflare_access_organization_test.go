@@ -75,7 +75,6 @@ func TestMissingAccessOrganizationStopsBeforeTokenCreation(t *testing.T) {
 		{"reconnect", "connect", true, runCloudflareConnect, [][]string{{"--dry-run"}, {"--dry-run", "--json"}, {"--confirm", "shop/prod"}, {"--confirm", "shop/prod", "--json"}, nil}},
 		{"rotate", "rotate", true, runCloudflareRotate, [][]string{nil, {"--confirm", "shop/prod"}, {"--confirm", "shop/prod", "--json"}}},
 	} {
-		next := "set up a Cloudflare Zero Trust organization for account acct-shop, then re-run kedgr cloudflare " + state.command + " --context shop/prod"
 		for _, mode := range state.modes {
 			t.Run(strings.TrimSpace(state.name+" "+strings.Join(mode, " ")), func(t *testing.T) {
 				agent, cfg, fake := organizationFixture(t, accessProtectedManifest, accessSessionScopes(), state.installed)
@@ -83,6 +82,7 @@ func TestMissingAccessOrganizationStopsBeforeTokenCreation(t *testing.T) {
 					t.Errorf("asked %q for a credential that cannot work", prompt)
 					return true, nil
 				}
+				next := "set up a Cloudflare Zero Trust organization for account acct-shop, then re-run kedgr cloudflare " + state.command + ` --context shop/prod --config "` + cfg + `"`
 				installed := agent.credential.Current
 				before := len(fake.Calls())
 				var out, errs bytes.Buffer
@@ -100,7 +100,11 @@ func TestMissingAccessOrganizationStopsBeforeTokenCreation(t *testing.T) {
 				if dryRun {
 					message = out.String()
 				}
-				if !strings.Contains(message, missing+"; "+next) {
+				want := missing + "; " + next
+				if dryRun && asJSON {
+					want = inJSON(want)
+				}
+				if !strings.Contains(message, want) {
 					t.Errorf("no reason and next step\nstdout: %s\nstderr: %s", out.String(), errs.String())
 				}
 				if !asJSON {

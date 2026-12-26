@@ -83,10 +83,11 @@ func TestCloudflareGuideRecoveryUsesExplicitConfig(t *testing.T) {
 				if code != wantCode || reads.Load() != 1 || !pending.Load() || wrong.Load() != 0 {
 					t.Fatalf("guide did not stop at its outcome: exit %d reads %d pending %v wrong %d", code, reads.Load(), pending.Load(), wrong.Load())
 				}
-				command := "kedgr cloudflare connect --context shop/prod --resume"
+				command := "kedgr cloudflare connect --context shop/prod"
 				if entry != "setup-implicit" {
 					command += " --config " + shellDoubleQuote(custom)
 				}
+				command += " --resume"
 				seen := 0
 				for _, line := range strings.Split(out+errs, "\n") {
 					if !strings.Contains(line, "kedgr cloudflare connect") {

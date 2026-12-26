@@ -119,16 +119,16 @@ func checkCloudflareConnectionTarget(ctx context.Context, sel commandSelection, 
 		return cloudflareTarget{}, agentclient.ErrInvalidResponse
 	}
 
-	if err := checkCloudflareTargetConsistency(loaded, status, accountID); err != nil {
-		return cloudflareTarget{}, err
-	}
-
-	return cloudflareTarget{
+	target := cloudflareTarget{
 		selection: sel,
 		agent:     agentTarget,
 		loaded:    loaded,
 		status:    status,
-	}, nil
+	}
+	if err := checkCloudflareTargetConsistency(loaded, status, accountID, cloudflareSelectors(target)); err != nil {
+		return cloudflareTarget{}, err
+	}
+	return target, nil
 }
 
 func validateCloudflareManifestProject(sel commandSelection, target *agentclient.Target, manifestProject string) error {
@@ -143,7 +143,7 @@ func validateCloudflareManifestProject(sel commandSelection, target *agentclient
 	return nil
 }
 
-func checkCloudflareTargetConsistency(loaded *manifest.Loaded, status api.CloudflareCredentialStatus, flagAccountID string) error {
+func checkCloudflareTargetConsistency(loaded *manifest.Loaded, status api.CloudflareCredentialStatus, flagAccountID, selectors string) error {
 	var knownAccounts []string
 	addAccount := func(id string) {
 		if id == "" {
@@ -195,7 +195,7 @@ func checkCloudflareTargetConsistency(loaded *manifest.Loaded, status api.Cloudf
 		return fmt.Errorf("changing the Cloudflare secret from %s to %s is not supported directly: update the manifest to use %s or remove applied ingress first", status.SecretName, manifestSecret, status.SecretName)
 	}
 	if loaded != nil && manifestAccount == "" && len(knownAccounts) > 1 {
-		return fmt.Errorf("the recorded Cloudflare credential and applied ingress use different accounts (%s): review kedgr cloudflare status and kedgr ingress status", strings.Join(knownAccounts, ", "))
+		return fmt.Errorf("the recorded Cloudflare credential and applied ingress use different accounts (%s): review kedgr cloudflare status%s and kedgr ingress status", strings.Join(knownAccounts, ", "), selectors)
 	}
 	return nil
 }

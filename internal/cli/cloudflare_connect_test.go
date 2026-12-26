@@ -1049,7 +1049,7 @@ apps:
 		if code != exitHeld {
 			t.Fatalf("held replace install exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
 		}
-		if !strings.Contains(out.String(), "kedgr cloudflare connect --context shop/prod --resume") {
+		if !strings.Contains(out.String(), inJSON(`kedgr cloudflare connect --context shop/prod --config "`+cfg+`" --resume`)) {
 			t.Fatalf("held replace install guidance must name connect --resume, got:\n%s", out.String())
 		}
 		if len(deletedTokenIDs(fake.Calls()[beforeCalls:])) != 0 {
@@ -1083,7 +1083,7 @@ apps:
 		if code != exitHeld {
 			t.Fatalf("resume after install approval exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
 		}
-		if !strings.Contains(out.String(), "kedgr cloudflare connect --context shop/prod --resume") {
+		if !strings.Contains(out.String(), inJSON(`kedgr cloudflare connect --context shop/prod --config "`+cfg+`" --resume`)) {
 			t.Fatalf("held replace retirement guidance must name connect --resume, got:\n%s", out.String())
 		}
 
@@ -1136,7 +1136,7 @@ apps:
 		if code != 1 {
 			t.Fatalf("replace with delete refusal exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
 		}
-		if !strings.Contains(out.String(), "kedgr cloudflare connect --context shop/prod --resume") {
+		if !strings.Contains(out.String(), inJSON(`kedgr cloudflare connect --context shop/prod --config "`+cfg+`" --resume`)) {
 			t.Fatalf("delete refusal guidance must name connect --resume, got:\n%s", out.String())
 		}
 		if agent.credential.Previous == nil || agent.credential.Previous.ID != oldID {

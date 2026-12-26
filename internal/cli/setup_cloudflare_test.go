@@ -198,7 +198,7 @@ func TestSetupOptionalCloudflareFields(t *testing.T) {
 		if code != 0 || reads.Load() != 1 || !pending.Load() {
 			t.Fatalf("exit %d reads %d pending %v: %s%s", code, reads.Load(), pending.Load(), out, errs)
 		}
-		if !strings.Contains(out, "finish Cloudflare credential configuration: ") || !strings.Contains(out, "kedgr cloudflare connect --context shop/prod --resume") ||
+		if !strings.Contains(out, "finish Cloudflare credential configuration: ") || !strings.Contains(out, "kedgr cloudflare connect --context shop/prod --config "+shellDoubleQuote(f.guide.cfg)+" --resume") ||
 			strings.Contains(out, "still missing") || strings.Contains(out, "set the secrets") {
 			t.Fatalf("next steps after a held credential:\n%s", out)
 		}

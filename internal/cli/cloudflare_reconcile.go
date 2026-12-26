@@ -47,24 +47,17 @@ func isRotationAttempt(a cloudflareAttempt) bool {
 		a.RetireApprovalID != ""
 }
 
-func attemptResumeCommand(a cloudflareAttempt, wantConfirm string) string {
-	if isDisconnectAttempt(a) {
-		return "kedgr cloudflare disconnect --context " + wantConfirm + " --resume"
-	}
-	if isRotationAttempt(a) {
-		return "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
-	}
-	return "kedgr cloudflare connect --context " + wantConfirm + " --resume"
+func attemptResumeCommand(a cloudflareAttempt, target cloudflareTarget) string {
+	return attemptBaseCommand(a) + cloudflareSelectors(target) + " --resume"
 }
 
 func attemptBaseCommand(a cloudflareAttempt) string {
-	if isDisconnectAttempt(a) {
-		return "kedgr cloudflare disconnect"
-	}
-	if isRotationAttempt(a) {
-		return "kedgr cloudflare rotate"
-	}
-	return "kedgr cloudflare connect"
+	return "kedgr cloudflare " + resumeCmdForAttempt(a)
+}
+
+// cloudflareFreshCredentialStep is the next step after an unused candidate token is deleted.
+func cloudflareFreshCredentialStep(baseCmd string, target cloudflareTarget) string {
+	return "run " + baseCmd + cloudflareSelectors(target) + " to create and install a fresh credential"
 }
 
 func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareTarget, attempt cloudflareAttempt, f cloudflareFlags, out, errout io.Writer) (cloudflareOutcome, error) {
@@ -77,7 +70,7 @@ func reconcileCloudflareAttemptWithFlags(ctx context.Context, target cloudflareT
 			fmt.Errorf("attempt %s targets %s/%s, not %s/%s", attempt.ID, attempt.Project, attempt.Environment, target.agent.Project, target.agent.Env)
 	}
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
-	resumeCmd := attemptResumeCommand(attempt, wantConfirm)
+	resumeCmd := attemptResumeCommand(attempt, target)
 	if f.confirm != "" && f.confirm != wantConfirm {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, "reconcile", "refused", "", cloudflareOutcome{}),
 			fmt.Errorf("--confirm does not match selected target %s", wantConfirm)
@@ -256,8 +249,7 @@ func reconcileInstalledAttempt(attemptDir string, target cloudflareTarget, attem
 	if statusConfirmsCloudflareAttempt(status, target, attempt) {
 		if status.Previous != nil {
 			// Preserve the attempt until retirement acknowledgement is confirmed.
-			wantConfirm := target.agent.Project + "/" + target.agent.Env
-			rec := "run kedgr cloudflare rotate --context " + wantConfirm + " --resume to retire previous Cloudflare credential " + status.Previous.ID
+			rec := "run kedgr cloudflare rotate" + cloudflareSelectors(target) + " --resume to retire previous Cloudflare credential " + status.Previous.ID
 			return cloudflareOutcome{
 					State:             "retirement_pending",
 					Action:            attempt.Action,
@@ -452,7 +444,7 @@ func reconcileCloudflareOrphan(
 
 	opClient := cloudflareAPIClient(rt, grant.AccessToken)
 	candidate, reason, lookupStatus := identifyProvenCloudflareOrphan(ctx, opClient, attempt, secrets)
-	resumeCmd := attemptResumeCommand(attempt, wantConfirm)
+	resumeCmd := attemptResumeCommand(attempt, target)
 	baseCmd := attemptBaseCommand(attempt)
 	switch lookupStatus {
 	case orphanUncertain:
@@ -484,7 +476,7 @@ func reconcileCloudflareOrphan(
 		return cloudflareOutcome{
 			State:    "closed",
 			Action:   "close",
-			Recovery: fmt.Sprintf("Cloudflare may still hold a token it cannot list; check account %s before running %s to create and install a fresh credential", attempt.AccountID, baseCmd),
+			Recovery: fmt.Sprintf("Cloudflare may still hold a token it cannot list; check account %s before running %s%s to create and install a fresh credential", attempt.AccountID, baseCmd, cloudflareSelectors(target)),
 		}, nil
 	}
 
@@ -499,7 +491,7 @@ func reconcileCloudflareOrphan(
 			fmt.Fprintf(out, "Unused Cloudflare candidate token found:\n  Token ID: %s\n  Name:     %s\n  Account:  %s\n", candidate.ID, candidate.Name, attempt.AccountID)
 			fmt.Fprintln(out, "Its single-use secret value cannot be recovered. Re-run with --resume to confirm deleting this unused candidate.")
 		}
-		return cloudflareFailureOutcome(cloudflareOutcome{}, "cleanup", "unconfirmed", fmt.Sprintf("run %s --context %s --resume --confirm %s to delete unused Cloudflare token %s in account %s", baseCmd, wantConfirm, wantConfirm, candidate.ID, attempt.AccountID), cloudflareOutcome{}),
+		return cloudflareFailureOutcome(cloudflareOutcome{}, "cleanup", "unconfirmed", fmt.Sprintf("run %s%s --resume --confirm %s to delete unused Cloudflare token %s in account %s", baseCmd, cloudflareSelectors(target), wantConfirm, candidate.ID, attempt.AccountID), cloudflareOutcome{}),
 			fmt.Errorf("unused Cloudflare token %s requires explicit recovery confirmation via %s", candidate.ID, resumeCmd)
 	}
 
@@ -509,7 +501,7 @@ func reconcileCloudflareOrphan(
 				fmt.Errorf("noninteractive orphan cleanup requires --confirm %s", wantConfirm)
 		}
 		fmt.Fprintf(out, "Unused Cloudflare candidate token found:\n  Token ID: %s\n  Name:     %s\n  Account:  %s\n", candidate.ID, candidate.Name, attempt.AccountID)
-		fmt.Fprintf(out, "Its single-use secret value cannot be recovered. Deleting this unused candidate allows a later %s to create a fresh credential.\n", baseCmd)
+		fmt.Fprintf(out, "Its single-use secret value cannot be recovered. Deleting this unused candidate allows a later %s to create a fresh credential.\n", baseCmd+cloudflareSelectors(target))
 		prompt := fmt.Sprintf("Delete unused Cloudflare token %s (%s) in account %s? [y/N] ", candidate.ID, candidate.Name, attempt.AccountID)
 		yes, cErr := cloudflareConfirmFunc(ctx, out, prompt, wantConfirm)
 		if cErr != nil {
@@ -534,7 +526,7 @@ func reconcileCloudflareOrphan(
 	return cloudflareOutcome{
 		State:    "cleaned",
 		Action:   "cleanup",
-		Recovery: "run " + baseCmd + " to create and install a fresh credential",
+		Recovery: cloudflareFreshCredentialStep(baseCmd, target),
 	}, nil
 }
 
@@ -681,9 +673,9 @@ func runCloudflareResume(ctx context.Context, target cloudflareTarget, f cloudfl
 		if target.status.Previous != nil {
 			installed := target.status.Current != nil
 			confirmed := installed && len(target.status.Checks) > 0 && allCloudflareChecksOK(target.status.Checks)
-			resumeCmd := "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
+			resumeCmd := "kedgr cloudflare rotate" + cloudflareSelectors(target) + " --resume"
 			if target.status.Mode == "pending" {
-				resumeCmd = "kedgr cloudflare disconnect --context " + wantConfirm + " --resume"
+				resumeCmd = "kedgr cloudflare disconnect" + cloudflareSelectors(target) + " --resume"
 			}
 			return plan, cloudflareOutcome{
 					State:             "retirement_pending",
@@ -714,13 +706,13 @@ func runCloudflareResume(ctx context.Context, target cloudflareTarget, f cloudfl
 	// direct the operator to the matching lifecycle command and leave all local evidence intact.
 	for _, attempt := range attempts {
 		if isDisconnectAttempt(attempt) {
-			cmd := "kedgr cloudflare disconnect --context " + wantConfirm + " --resume"
+			cmd := "kedgr cloudflare disconnect" + cloudflareSelectors(target) + " --resume"
 			plan.Action = "disconnect"
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "unfinished_attempt", "run "+cmd, cloudflareOutcome{RetirementPending: target.status.Previous != nil}),
 				fmt.Errorf("an unfinished Cloudflare disconnect attempt exists; run %s", cmd)
 		}
 		if isRotationAttempt(attempt) {
-			cmd := "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
+			cmd := "kedgr cloudflare rotate" + cloudflareSelectors(target) + " --resume"
 			plan.Action = "rotate"
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "unfinished_attempt", "run "+cmd, cloudflareOutcome{Installed: target.status.Current != nil, RetirementPending: target.status.Previous != nil}),
 				fmt.Errorf("an unfinished Cloudflare rotation attempt exists; run %s", cmd)
@@ -737,7 +729,7 @@ func runCloudflareResume(ctx context.Context, target cloudflareTarget, f cloudfl
 			freshStatus, stErr := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, attempt.SecretName)
 			if stErr != nil {
 				return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "uncertain",
-						"retry kedgr cloudflare connect --context "+wantConfirm+" --resume when the agent is available",
+						"retry kedgr cloudflare connect"+cloudflareSelectors(target)+" --resume when the agent is available",
 						cloudflareOutcome{ApprovalID: attempt.ApprovalID}),
 					errors.New("Cloudflare credential status could not be confirmed") //nolint:staticcheck // Cloudflare is a proper name.
 			}
@@ -758,7 +750,7 @@ func runCloudflareResume(ctx context.Context, target cloudflareTarget, f cloudfl
 				if bindErr := checkAttemptRetirementBinding(freshStatus, &attempt); bindErr != nil {
 					plan.Action = "replace"
 					return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "uncertain",
-							"inspect status and Cloudflare account before retrying kedgr cloudflare connect --context "+wantConfirm+" --resume",
+							"inspect status and Cloudflare account before retrying kedgr cloudflare connect"+cloudflareSelectors(target)+" --resume",
 							cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: true}),
 						bindErr
 				}
@@ -777,7 +769,7 @@ func runCloudflareResume(ctx context.Context, target cloudflareTarget, f cloudfl
 						if bindErr := checkAttemptRetirementBinding(freshStatus, &attempt); bindErr != nil {
 							plan.Action = "replace"
 							return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "uncertain",
-									"inspect status and Cloudflare account before retrying kedgr cloudflare connect --context "+wantConfirm+" --resume",
+									"inspect status and Cloudflare account before retrying kedgr cloudflare connect"+cloudflareSelectors(target)+" --resume",
 									cloudflareOutcome{Installed: true, RetirementPending: true}),
 								bindErr
 						}
@@ -788,7 +780,7 @@ func runCloudflareResume(ctx context.Context, target cloudflareTarget, f cloudfl
 						if wErr := cloudflareWriteAttempt(attemptDir, attempt); wErr != nil {
 							plan.Action = "replace"
 							return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "replace", "retirement_pending",
-									"run kedgr cloudflare connect --context "+wantConfirm+" --resume",
+									"run kedgr cloudflare connect"+cloudflareSelectors(target)+" --resume",
 									cloudflareOutcome{Installed: true, RetirementPending: true}),
 								errors.New("record installed Cloudflare credential before retirement")
 						}
@@ -844,9 +836,6 @@ func formatCloudflareResumeOutcome(out io.Writer, plan cloudflarePlan, outcome c
 			fmt.Fprintf(out, "No unfinished Cloudflare connection attempts for %s/%s.\n", plan.Project, plan.Environment)
 			return
 		}
-	case "cleaned":
-		fmt.Fprintln(out, "Deleted unused Cloudflare candidate token. Run kedgr cloudflare connect to create and install a fresh credential.")
-		return
 	case "closed":
 		fmt.Fprintln(out, "Closed unfinished Cloudflare attempt without deleting any provider token.")
 		if outcome.Recovery != "" {

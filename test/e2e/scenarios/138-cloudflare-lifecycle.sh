@@ -927,7 +927,7 @@ expect_code "protected disconnect resume stops on lost provider DELETE response"
 
 pd_plain=$("$CF_CLI_BIN" cloudflare disconnect --context "$prot_proj/prot" --config "$cfg_bot" --resume 2>"$work/pd-plain.err"); code=$?
 expect_code "plain disconnect --resume after lost DELETE refuses auto-clear" 1 "$code" "$pd_plain$(cat "$work/pd-plain.err")"
-if grep -q -- "kedgr cloudflare disconnect --context $prot_proj/prot --resume --mark-retired $prot_disc_id" <<<"$pd_plain"; then
+if grep -q -- "kedgr cloudflare disconnect --context $prot_proj/prot --config \"$cfg_bot\" --resume --mark-retired $prot_disc_id" <<<"$pd_plain"; then
   pass "lost deletion response guided operator to disconnect --resume --mark-retired"
 else
   fail "missing disconnect --mark-retired guidance after lost deletion" "$pd_plain"

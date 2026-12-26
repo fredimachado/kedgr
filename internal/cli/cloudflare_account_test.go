@@ -134,19 +134,19 @@ func TestConnectRecordedAccountsDisagree(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status := api.CloudflareCredentialStatus{Mode: tc.mode, SecretName: "CF_TOKEN", AppliedAccountID: "acct-shop", Current: tc.current, Previous: tc.previous}
-			err := checkCloudflareTargetConsistency(loaded, status, "")
+			err := checkCloudflareTargetConsistency(loaded, status, "", "")
 			if err == nil || !strings.Contains(err.Error(), "acct-first") || !strings.Contains(err.Error(), "acct-shop") {
 				t.Fatalf("error %v, want a refusal that names both recorded accounts", err)
 			}
-			if err := checkCloudflareTargetConsistency(nil, status, ""); err != nil {
+			if err := checkCloudflareTargetConsistency(nil, status, "", ""); err != nil {
 				t.Fatalf("a command without a manifest was refused: %v", err)
 			}
-			err = checkCloudflareTargetConsistency(loaded, status, "acct-shop")
+			err = checkCloudflareTargetConsistency(loaded, status, "acct-shop", "")
 			if err == nil || err.Error() != "--account-id acct-shop conflicts with installed credential account acct-first" {
 				t.Fatalf("error %v, want the existing --account-id conflict", err)
 			}
 			status.AppliedAccountID = "acct-first"
-			if err := checkCloudflareTargetConsistency(loaded, status, ""); err != nil {
+			if err := checkCloudflareTargetConsistency(loaded, status, "", ""); err != nil {
 				t.Fatalf("agreeing records were refused: %v", err)
 			}
 		})
@@ -225,7 +225,9 @@ func accountChangeFixture(t *testing.T, agent *fakeConnectAgent) (cfg string, fa
 }
 
 func TestConnectAccountChangedDuringAuthorization(t *testing.T) {
-	const want = "Cloudflare account changed during authorization. Review and run kedgr cloudflare connect again."
+	want := func(cfg string) string {
+		return `Cloudflare account changed during authorization. Review and run kedgr cloudflare connect --context shop/prod --config "` + cfg + `" again.`
+	}
 	t.Run("after planning", func(t *testing.T) {
 		agent := newFakeConnectAgent(t, "shop", "prod")
 		cfg, fake := accountChangeFixture(t, agent)
@@ -242,8 +244,8 @@ func TestConnectAccountChangedDuringAuthorization(t *testing.T) {
 		before := len(fake.Calls())
 		var out, errs bytes.Buffer
 		outcome, err := connectCloudflare(ctx, target, plan, flags, &out, &errs)
-		if err == nil || err.Error() != want || outcome.State != "refused" {
-			t.Errorf("outcome %+v error %v, want a refusal with %q", outcome, err, want)
+		if err == nil || err.Error() != want(cfg) || outcome.State != "refused" {
+			t.Errorf("outcome %+v error %v, want a refusal with %q", outcome, err, want(cfg))
 		}
 		assertNoCredentialIssued(t, agent, fake.Calls()[before:])
 	})
@@ -253,8 +255,8 @@ func TestConnectAccountChangedDuringAuthorization(t *testing.T) {
 		cfg, fake := accountChangeFixture(t, agent)
 		before := len(fake.Calls())
 		var out, errs bytes.Buffer
-		if code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs); code == 0 || !strings.Contains(errs.String(), want) {
-			t.Errorf("exit %d, want a refusal with %q\nstdout: %s\nstderr: %s", code, want, out.String(), errs.String())
+		if code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs); code == 0 || !strings.Contains(errs.String(), want(cfg)) {
+			t.Errorf("exit %d, want a refusal with %q\nstdout: %s\nstderr: %s", code, want(cfg), out.String(), errs.String())
 		}
 		if !strings.Contains(out.String(), "Shop (acct-shop)") {
 			t.Errorf("the plan before the authorization does not name acct-shop: %s", out.String())
@@ -529,4 +531,43 @@ func TestAppliedAccountIsNotAskedForWithoutNeed(t *testing.T) {
 			t.Errorf("exit %d stderr %q, %d stores, status requests %q, %d Cloudflare requests: want the value stored without a check", code, errout, len(stores), statusRequests, requests.Load())
 		}
 	})
+}
+
+// The status command without selectors reports the local session, not this environment.
+func TestRecordedAccountsDisagreeNamesTheEnvironmentStatus(t *testing.T) {
+	for _, explicitConfig := range []bool{true, false} {
+		name := "KEDGR_CONFIG"
+		if explicitConfig {
+			name = "--config"
+		}
+		t.Run(name, func(t *testing.T) {
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			cfg, _, _, _, _, _ := rotateFixture(t, agent)
+			agent.credential.AppliedAccountID = "acct-other"
+			t.Setenv("KEDGR_CONFIG", cfg)
+			selection := selectionInput{contexts: []string{"shop/prod"}}
+			selected := " --context shop/prod"
+			if explicitConfig {
+				selection.config = cfg
+				selected += ` --config "` + cfg + `"`
+			}
+			sel, err := resolveSelection("cloudflare status", selection)
+			if err != nil {
+				t.Fatal(err)
+			}
+			agentTarget, err := sel.target(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := manifest.LoadDetailed(writeAccessManifestFixture(t, t.TempDir(), withoutAccountID(t, connectBaseManifest)), "prod")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = checkCloudflareConnectionTarget(context.Background(), sel, agentTarget, loaded, "CF_TOKEN", "")
+			want := "review kedgr cloudflare status" + selected + " and kedgr ingress status"
+			if err == nil || !strings.HasSuffix(err.Error(), want) {
+				t.Fatalf("error %v, want it to end with %q", err, want)
+			}
+		})
+	}
 }
