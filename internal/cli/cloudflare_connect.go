@@ -77,7 +77,7 @@ func authorizeAndResolveCloudflarePlan(ctx context.Context, target cloudflareTar
 			fmt.Errorf("--confirm does not match selected target %s", wantConfirm)
 	}
 	if !cloudflareCanIncrementalAuthorize(f, out) {
-		recovery, scopeErr := cloudflareMissingScopeGuidance("connect", wantConfirm, plan.missingScopes)
+		recovery, scopeErr := cloudflareMissingScopeGuidance("connect", cloudflareSelectors(target), plan.missingScopes)
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", recovery, cloudflareOutcome{}), scopeErr
 	}
 	writeCloudflareConnectText(out, plan, styleFor(out, true))
@@ -93,8 +93,8 @@ func authorizeAndResolveCloudflarePlan(ctx context.Context, target cloudflareTar
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "failed", "", cloudflareOutcome{}), err
 	}
-	if err := authorizeAdditionalCloudflareScopes(ctx, mgr, plan.sessionScopes, plan.missingScopes, f, out, errout); err != nil {
-		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "run kedgr cloudflare connect again to authorize the required permissions", cloudflareOutcome{}), err
+	if err := authorizeAdditionalCloudflareScopes(ctx, mgr, cloudflareSelectors(target), plan.sessionScopes, plan.missingScopes, f, out, errout); err != nil {
+		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "run kedgr cloudflare connect"+cloudflareSelectors(target)+" again to authorize the required permissions", cloudflareOutcome{}), err
 	}
 	replanFlags := f
 	replanFlags.session = mgr
@@ -105,7 +105,7 @@ func authorizeAndResolveCloudflarePlan(ctx context.Context, target cloudflareTar
 	}
 	if plan.Account.ID != "" && resolved.Account.ID != plan.Account.ID {
 		return resolved, cloudflareFailureOutcome(cloudflareOutcome{}, resolved.Action, "refused", "", cloudflareOutcome{}),
-			errors.New("Cloudflare account changed during authorization. Review and run kedgr cloudflare connect again.") //nolint:staticcheck // Cloudflare is a proper name, and the message is two sentences.
+			fmt.Errorf("Cloudflare account changed during authorization. Review and run kedgr cloudflare connect%s again.", cloudflareSelectors(target)) //nolint:staticcheck // Cloudflare is a proper name, and the message is two sentences.
 	}
 	if resolved.incomplete {
 		if len(resolved.missingScopes) > 0 {
@@ -153,10 +153,9 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		return cloudflareFailureOutcome(cloudflareOutcome{}, "unknown", "unknown", "retry when Cloudflare verification is available", cloudflareOutcome{}),
 			errors.New("unable to verify current Cloudflare credential; no replacement was created")
 	case "resume_required":
-		wantConfirm := target.agent.Project + "/" + target.agent.Env
-		resumeCmd := "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
+		resumeCmd := "kedgr cloudflare rotate" + cloudflareSelectors(target) + " --resume"
 		if target.status.Mode == "pending" {
-			resumeCmd = "kedgr cloudflare disconnect --context " + wantConfirm + " --resume"
+			resumeCmd = "kedgr cloudflare disconnect" + cloudflareSelectors(target) + " --resume"
 		}
 		return cloudflareFailureOutcome(cloudflareOutcome{}, "resume_required", "resume_required", "run "+resumeCmd, cloudflareOutcome{Installed: target.status.Current != nil, RetirementPending: target.status.Previous != nil}),
 			fmt.Errorf("a previous Cloudflare credential retirement is pending; run %s", resumeCmd)
@@ -183,7 +182,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	// Confirm before any target re-read, attempt write, or Cloudflare POST.
 	wantConfirm := target.agent.Project + "/" + target.agent.Env
 	if plan.additionalConsent && len(plan.missingScopes) > 0 && !cloudflareCanIncrementalAuthorize(f, out) {
-		recovery, scopeErr := cloudflareMissingScopeGuidance("connect", wantConfirm, plan.missingScopes)
+		recovery, scopeErr := cloudflareMissingScopeGuidance("connect", cloudflareSelectors(target), plan.missingScopes)
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", recovery, cloudflareOutcome{}), scopeErr
 	}
 	if f.confirm != "" {
@@ -264,7 +263,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	}
 	if stateChanged {
 		return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "", cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: freshStatus.Previous != nil}),
-			errors.New("environment credential state changed after confirmation; review and run kedgr cloudflare connect again")
+			fmt.Errorf("environment credential state changed after confirmation; review and run kedgr cloudflare connect%s again", cloudflareSelectors(target))
 	}
 
 	// Step 2: Check for existing unfinished attempts before intentionally starting another.
@@ -281,12 +280,12 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	if len(existingAttempts) > 0 {
 		for _, a := range existingAttempts {
 			if isDisconnectAttempt(a) {
-				cmd := "kedgr cloudflare disconnect --context " + wantConfirm + " --resume"
+				cmd := "kedgr cloudflare disconnect" + cloudflareSelectors(target) + " --resume"
 				return cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "unfinished_attempt", "run "+cmd, cloudflareOutcome{RetirementPending: freshStatus.Previous != nil}),
 					fmt.Errorf("an unfinished Cloudflare disconnect attempt exists; run %s", cmd)
 			}
 			if isRotationAttempt(a) {
-				cmd := "kedgr cloudflare rotate --context " + wantConfirm + " --resume"
+				cmd := "kedgr cloudflare rotate" + cloudflareSelectors(target) + " --resume"
 				return cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "unfinished_attempt", "run "+cmd, cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: freshStatus.Previous != nil}),
 					fmt.Errorf("an unfinished Cloudflare rotation attempt exists; run %s", cmd)
 			}
@@ -322,11 +321,11 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 	}
 	if plan.additionalConsent && len(plan.missingScopes) > 0 {
 		if !cloudflareCanIncrementalAuthorize(f, out) {
-			recovery, scopeErr := cloudflareMissingScopeGuidance("connect", wantConfirm, plan.missingScopes)
+			recovery, scopeErr := cloudflareMissingScopeGuidance("connect", cloudflareSelectors(target), plan.missingScopes)
 			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", recovery, cloudflareOutcome{}), scopeErr
 		}
-		if err := authorizeAdditionalCloudflareScopes(ctx, mgr, plan.sessionScopes, plan.missingScopes, f, out, errout); err != nil {
-			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "run kedgr cloudflare connect again to authorize the required permissions", cloudflareOutcome{}), err
+		if err := authorizeAdditionalCloudflareScopes(ctx, mgr, cloudflareSelectors(target), plan.sessionScopes, plan.missingScopes, f, out, errout); err != nil {
+			return cloudflareFailureOutcome(cloudflareOutcome{}, plan.Action, "refused", "run kedgr cloudflare connect"+cloudflareSelectors(target)+" again to authorize the required permissions", cloudflareOutcome{}), err
 		}
 	}
 	grant, err := mgr.Access(ctx)
@@ -345,7 +344,7 @@ func connectCloudflare(ctx context.Context, target cloudflareTarget, plan cloudf
 		prevTokenID = freshStatus.Current.ID
 		keepAttemptOnOK = true
 	}
-	connectResumeCmd := "kedgr cloudflare connect --context " + wantConfirm + " --resume"
+	connectResumeCmd := "kedgr cloudflare connect" + cloudflareSelectors(target) + " --resume"
 	attempt, outcome, err := issueAndInstallCloudflareCredential(ctx, rt, grant.AccessToken, agentHTTP, target, targetKey, attemptDir, cloudflareIssueRequest{
 		action:            plan.Action,
 		resumeCmd:         connectResumeCmd,
@@ -401,9 +400,6 @@ func issueAndInstallCloudflareCredential(
 	secrets []string,
 ) (cloudflareAttempt, cloudflareOutcome, error) {
 	resumeCmd := req.resumeCmd
-	if resumeCmd == "" {
-		resumeCmd = "kedgr cloudflare connect --resume"
-	}
 	attemptID, err := newCloudflareAttemptID()
 	if err != nil {
 		return cloudflareAttempt{}, cloudflareFailureOutcome(cloudflareOutcome{}, req.action, "failed", "", cloudflareOutcome{}), err
@@ -640,9 +636,6 @@ func settleLostCloudflareInstall(
 	secrets []string,
 ) (cloudflareAttempt, cloudflareOutcome, error) {
 	resumeCmd := req.resumeCmd
-	if resumeCmd == "" {
-		resumeCmd = "kedgr cloudflare connect --resume"
-	}
 	fresh, err := agentclient.CloudflareCredential(ctx, agentHTTP, target.agent, req.secretName)
 	if err == nil && statusConfirmsCloudflareInstall(fresh, target, req.accountID, req.zoneIDs, attempt, tokenID) {
 		if req.keepAttemptOnOK {
@@ -779,8 +772,8 @@ func validateInstallChecksOK(tokenID, accountID string, zoneIDs []string, wantAc
 
 const cloudflareAccessOrganizationMissing = "Cloudflare Zero Trust organization not found for this account"
 
-func cloudflareAccessOrganizationRecovery(cmd, contextRef, accountID string) string {
-	return fmt.Sprintf("set up a Cloudflare Zero Trust organization for account %s, then re-run kedgr cloudflare %s --context %s", accountID, cmd, contextRef)
+func cloudflareAccessOrganizationRecovery(cmd, selectors, accountID string) string {
+	return fmt.Sprintf("set up a Cloudflare Zero Trust organization for account %s, then re-run kedgr cloudflare %s%s", accountID, cmd, selectors)
 }
 
 // missingCloudflareAccessOrganization reads the organization before a token exists. It reports only Cloudflare's answer
@@ -789,7 +782,7 @@ func missingCloudflareAccessOrganization(ctx context.Context, client *cloudflare
 	if _, err := client.AccessOrganization(ctx, accountID); !errors.Is(err, cloudflare.ErrAccessOrganizationMissing) {
 		return "", nil
 	}
-	recovery = cloudflareAccessOrganizationRecovery(cmd, target.agent.Project+"/"+target.agent.Env, accountID)
+	recovery = cloudflareAccessOrganizationRecovery(cmd, cloudflareSelectors(target), accountID)
 	return recovery, errors.New(cloudflareAccessOrganizationMissing + "; " + recovery)
 }
 
@@ -824,17 +817,13 @@ func cloudflareMissingBaseScopeGuidance(needsDNS bool, missing []string) (recove
 	return recovery, fmt.Errorf("Cloudflare session is missing required scopes (%s); %s", scopeList, recovery) //nolint:staticcheck // Cloudflare is a proper name.
 }
 
-func cloudflareMissingScopeGuidance(cmd, contextRef string, missing []string) (recovery string, err error) {
+func cloudflareMissingScopeGuidance(cmd, selectors string, missing []string) (recovery string, err error) {
 	sorted := slices.Clone(missing)
 	slices.Sort(sorted)
 	scopeList := strings.Join(sorted, ", ")
 	hasAccessScope := slices.Contains(sorted, cfoauth.ScopeAccessWrite) || slices.Contains(sorted, cfoauth.ScopeAccessAcctWrite)
 	if hasAccessScope {
-		target := "kedgr cloudflare " + cmd
-		if contextRef != "" {
-			target += " --context " + contextRef
-		}
-		recovery = fmt.Sprintf("run %s at an interactive terminal to authorize the additional Cloudflare permissions", target)
+		recovery = fmt.Sprintf("run kedgr cloudflare %s%s at an interactive terminal to authorize the additional Cloudflare permissions", cmd, selectors)
 		return recovery, fmt.Errorf("Cloudflare session is missing required scopes (%s) and cannot authorize interactively in noninteractive mode; %s", scopeList, recovery) //nolint:staticcheck // Cloudflare is a proper name.
 	}
 	profile := "tunnel"
@@ -845,9 +834,9 @@ func cloudflareMissingScopeGuidance(cmd, contextRef string, missing []string) (r
 	return recovery, fmt.Errorf("Cloudflare session is missing required scopes (%s) and cannot authorize interactively in noninteractive mode; %s", scopeList, recovery) //nolint:staticcheck // Cloudflare is a proper name.
 }
 
-func authorizeAdditionalCloudflareScopes(ctx context.Context, mgr *cfoauth.Manager, sessionScopes, missingScopes []string, f cloudflareFlags, out, errout io.Writer) error {
+func authorizeAdditionalCloudflareScopes(ctx context.Context, mgr *cfoauth.Manager, selectors string, sessionScopes, missingScopes []string, f cloudflareFlags, out, errout io.Writer) error {
 	if !cloudflareCanIncrementalAuthorize(f, out) {
-		_, err := cloudflareMissingScopeGuidance("connect", "", missingScopes)
+		_, err := cloudflareMissingScopeGuidance("connect", selectors, missingScopes)
 		return err
 	}
 	requested := append(slices.Clone(sessionScopes), missingScopes...)

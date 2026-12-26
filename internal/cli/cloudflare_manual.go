@@ -113,7 +113,7 @@ func replaceCloudflareWithManual(ctx context.Context, target cloudflareTarget, f
 	plan.Action = cloudflareManualAction
 	ref := target.agent.Project + "/" + target.agent.Env
 	config := givenConfig(target.selection.location)
-	selected := " --context " + ref + config
+	selected := cloudflareSelectors(target)
 	retire := cloudflareManualRetireCommand(target)
 	ordinary := " --project " + target.agent.Project + " -e " + target.agent.Env + config
 	installed := cloudflareOutcome{Installed: true}
@@ -157,7 +157,7 @@ func replaceCloudflareWithManual(ctx context.Context, target cloudflareTarget, f
 		return plan, fail("failed", "", installed), err
 	}
 	if len(attempts) > 0 {
-		return plan, fail("unfinished_attempt", "run "+attemptResumeCommand(attempts[0], ref+config), installed),
+		return plan, fail("unfinished_attempt", "run "+attemptResumeCommand(attempts[0], target), installed),
 			errors.New("an unfinished Cloudflare credential attempt exists for this environment; finish it first")
 	}
 
@@ -378,7 +378,7 @@ func statusConfirmsManualReplacement(before, after api.CloudflareCredentialStatu
 }
 
 func cloudflareManualRetireCommand(target cloudflareTarget) string {
-	return "kedgr cloudflare disconnect --context " + target.agent.Project + "/" + target.agent.Env + givenConfig(target.selection.location) + " --resume"
+	return "kedgr cloudflare disconnect" + cloudflareSelectors(target) + " --resume"
 }
 
 // cloudflareManualAccountHint says what the next ingress apply needs when nothing is applied: the managed credential

@@ -253,7 +253,7 @@ func TestCloudflareDisconnectNeverRetiresExternal(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("plain disconnect --resume after lost DELETE exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
 		}
-		if !strings.Contains(out.String(), "kedgr cloudflare disconnect --context shop/prod --resume --mark-retired "+oldTokID) {
+		if !strings.Contains(out.String(), `kedgr cloudflare disconnect --context shop/prod --config "`+cfg+`" --resume --mark-retired `+oldTokID) {
 			t.Fatalf("expected disconnect --mark-retired guidance, got:\n%s", out.String())
 		}
 
@@ -815,7 +815,7 @@ func TestCloudflareDisconnectMarkRetiredUsesDisconnectGuidance(t *testing.T) {
 		if code != exitHeld {
 			t.Fatalf("pending mark-retired exit=%d, want %d (out=%q err=%q)", code, exitHeld, out.String(), errs.String())
 		}
-		if !strings.Contains(out.String(), "kedgr cloudflare disconnect --context shop/prod --resume") {
+		if !strings.Contains(out.String(), inJSON(`kedgr cloudflare disconnect --context shop/prod --config "`+cfg+`" --resume`)) {
 			t.Fatalf("expected disconnect --resume guidance, got:\n%s", out.String())
 		}
 		if strings.Contains(out.String(), "cloudflare rotate") {
@@ -836,7 +836,7 @@ func TestCloudflareDisconnectMarkRetiredUsesDisconnectGuidance(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("approved-unconfirmed mark-retired exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
 		}
-		if !strings.Contains(out.String(), "kedgr cloudflare disconnect --context shop/prod --resume") {
+		if !strings.Contains(out.String(), inJSON(`kedgr cloudflare disconnect --context shop/prod --config "`+cfg+`" --resume`)) {
 			t.Fatalf("expected disconnect --resume guidance, got:\n%s", out.String())
 		}
 		if strings.Contains(out.String(), "cloudflare rotate") {
@@ -852,7 +852,7 @@ func TestCloudflareDisconnectMarkRetiredUsesDisconnectGuidance(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("inventory failure mark-retired exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
 		}
-		if !strings.Contains(out.String(), "kedgr cloudflare disconnect --context shop/prod --resume --mark-retired "+oldTokID) {
+		if !strings.Contains(out.String(), inJSON(`kedgr cloudflare disconnect --context shop/prod --config "`+cfg+`" --resume --mark-retired `+oldTokID)) {
 			t.Fatalf("expected disconnect --resume --mark-retired guidance, got:\n%s", out.String())
 		}
 		if strings.Contains(out.String(), "cloudflare rotate") {

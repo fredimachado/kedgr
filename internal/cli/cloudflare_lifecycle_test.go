@@ -1327,7 +1327,7 @@ func TestCloudflareStatusPendingApprovalGuidanceByAction(t *testing.T) {
 		if code != 0 || errs != "" {
 			t.Fatalf("status --json exit=%d err=%q", code, errs)
 		}
-		if !strings.Contains(out, "kedgr cloudflare disconnect --context shop/prod --resume") {
+		if !strings.Contains(out, inJSON(`kedgr cloudflare disconnect --context shop/prod --config "`+cfg+`" --resume`)) {
 			t.Fatalf("held detach status must recommend disconnect --resume, got:\n%s", out)
 		}
 		if strings.Contains(out, "cloudflare connect --context shop/prod --resume") {
@@ -1377,7 +1377,7 @@ func TestCloudflareStatusPendingApprovalGuidanceByAction(t *testing.T) {
 		if code != 0 || errs != "" {
 			t.Fatalf("status --json exit=%d err=%q", code, errs)
 		}
-		if !strings.Contains(out, "kedgr cloudflare rotate --context shop/prod --resume") {
+		if !strings.Contains(out, inJSON(`kedgr cloudflare rotate --context shop/prod --config "`+cfg+`" --resume`)) {
 			t.Fatalf("held rotation install status must recommend rotate --resume, got:\n%s", out)
 		}
 	})
@@ -1414,7 +1414,7 @@ func TestCloudflareStatusPendingApprovalGuidanceByAction(t *testing.T) {
 		if code != 0 || errs != "" {
 			t.Fatalf("status --json exit=%d err=%q", code, errs)
 		}
-		if !strings.Contains(out, "kedgr cloudflare connect --context shop/prod --resume") {
+		if !strings.Contains(out, inJSON(`kedgr cloudflare connect --context shop/prod --config "`+cfg+`" --resume`)) {
 			t.Fatalf("held connect install status must recommend connect --resume, got:\n%s", out)
 		}
 	})
@@ -1498,73 +1498,87 @@ func TestCloudflareStatusWithLocalAttempts(t *testing.T) {
 		{"unfinished connect, no credential left, approvals readable", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{uncertain}, "unfinished_attempt", "", []string{"kedgr cloudflare connect --context shop/prod --resume"}, true},
 		{"disconnect after a connect, no credential left, approvals readable", api.CloudflareCredentialStatus{Mode: "missing"}, []cloudflareAttempt{uncertain, disconnectRetireHeld}, "unfinished_attempt", "", []string{"kedgr cloudflare disconnect --context shop/prod --resume"}, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			agent := newFakeConnectAgent(t, "shop", "prod")
-			agent.approvalsErr = !tc.readable
-			agent.credential = tc.status
-			agent.credential.Project, agent.credential.Environment = "shop", "prod"
-			t.Setenv("KEDGR_ENV", "")
-			cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
-			t.Setenv("KEDGR_CONFIG", cfg)
-			_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
-			t.Chdir(t.TempDir())
+		for _, explicitConfig := range []bool{true, false} {
+			name := tc.name + ", KEDGR_CONFIG"
+			if explicitConfig {
+				name = tc.name + ", --config"
+			}
+			t.Run(name, func(t *testing.T) {
+				agent := newFakeConnectAgent(t, "shop", "prod")
+				agent.approvalsErr = !tc.readable
+				agent.credential = tc.status
+				agent.credential.Project, agent.credential.Environment = "shop", "prod"
+				t.Setenv("KEDGR_ENV", "")
+				cfg := writeCLIConfigEntries(t, map[string]map[string]string{"shop": {"prod": agent.server.URL}})
+				t.Setenv("KEDGR_CONFIG", cfg)
+				_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+				t.Chdir(t.TempDir())
 
-			target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
-				selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			rt, err := cloudflareRuntimeProvider()
-			if err != nil {
-				t.Fatal(err)
-			}
-			key := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
-			for i, a := range tc.attempts {
-				a.ID = attemptID
-				if i > 0 {
-					a.ID = "22222222222222222222222222222222"
-				}
-				a.TargetKey, a.Project, a.Environment, a.SecretName, a.AccountID = key, "shop", "prod", "CF_TOKEN", account
-				a.StartedAt = time.Date(2026, 12, 1, 10, i, 0, 0, time.UTC)
-				if err := writeCloudflareAttempt(cloudflareAttemptDir(rt.StateDir, key), a); err != nil {
+				target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
+					selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+				})
+				if err != nil {
 					t.Fatal(err)
 				}
-			}
-
-			code, text, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg)
-			if code != 0 || errs != "" {
-				t.Fatalf("status exit=%d err=%q", code, errs)
-			}
-			wantLine := ""
-			if tc.approval != "" {
-				wantLine = "Approval       " + tc.approval + " (could not be checked)"
-			}
-			gotLine := ""
-			for line := range strings.Lines(text) {
-				if strings.HasPrefix(line, "Approval ") {
-					gotLine = strings.TrimRight(line, "\n")
+				rt, err := cloudflareRuntimeProvider()
+				if err != nil {
+					t.Fatal(err)
 				}
-			}
-			if gotLine != wantLine || !strings.Contains(text, "Management     "+tc.management+"\n") {
-				t.Fatalf("want management %s and approval line %q:\n%s", tc.management, wantLine, text)
-			}
-			if len(tc.recovery) > 0 && !strings.Contains(text, "Recovery       "+strings.Join(tc.recovery, "; ")+"\n") {
-				t.Fatalf("want recovery %q:\n%s", tc.recovery, text)
-			}
+				key := cloudflareAttemptTargetKey(rt.Namespace, target.selection.location.Value, target.agent.Base.String(), target.agent.Prefix)
+				for i, a := range tc.attempts {
+					a.ID = attemptID
+					if i > 0 {
+						a.ID = "22222222222222222222222222222222"
+					}
+					a.TargetKey, a.Project, a.Environment, a.SecretName, a.AccountID = key, "shop", "prod", "CF_TOKEN", account
+					a.StartedAt = time.Date(2026, 12, 1, 10, i, 0, 0, time.UTC)
+					if err := writeCloudflareAttempt(cloudflareAttemptDir(rt.StateDir, key), a); err != nil {
+						t.Fatal(err)
+					}
+				}
 
-			code, out, errs := runCLI("cloudflare", "status", "--context", "shop/prod", "--config", cfg, "--json")
-			if code != 0 || errs != "" {
-				t.Fatalf("status --json exit=%d err=%q", code, errs)
-			}
-			var doc cloudflareEnvironmentStatusJSON
-			if err := json.Unmarshal([]byte(out), &doc); err != nil {
-				t.Fatalf("decode JSON: %v\n%s", err, out)
-			}
-			if doc.Management != tc.management || doc.PendingApprovalID != "" || !slices.Equal(doc.RecoverySteps, tc.recovery) {
-				t.Fatalf("management=%q pending_approval_id=%q recovery=%q, want %q, none and %q",
-					doc.Management, doc.PendingApprovalID, doc.RecoverySteps, tc.management, tc.recovery)
-			}
-		})
+				statusArgs := []string{"cloudflare", "status", "--context", "shop/prod"}
+				recovery := slices.Clone(tc.recovery)
+				if explicitConfig {
+					statusArgs = append(statusArgs, "--config", cfg)
+					for i := range recovery {
+						recovery[i] = strings.ReplaceAll(recovery[i], "--context shop/prod", `--context shop/prod --config "`+cfg+`"`)
+					}
+				}
+				code, text, errs := runCLI(statusArgs...)
+				if code != 0 || errs != "" {
+					t.Fatalf("status exit=%d err=%q", code, errs)
+				}
+				wantLine := ""
+				if tc.approval != "" {
+					wantLine = "Approval       " + tc.approval + " (could not be checked)"
+				}
+				gotLine := ""
+				for line := range strings.Lines(text) {
+					if strings.HasPrefix(line, "Approval ") {
+						gotLine = strings.TrimRight(line, "\n")
+					}
+				}
+				if gotLine != wantLine || !strings.Contains(text, "Management     "+tc.management+"\n") {
+					t.Fatalf("want management %s and approval line %q:\n%s", tc.management, wantLine, text)
+				}
+				if len(recovery) > 0 && !strings.Contains(text, "Recovery       "+strings.Join(recovery, "; ")+"\n") {
+					t.Fatalf("want recovery %q:\n%s", recovery, text)
+				}
+
+				code, out, errs := runCLI(append(statusArgs, "--json")...)
+				if code != 0 || errs != "" {
+					t.Fatalf("status --json exit=%d err=%q", code, errs)
+				}
+				var doc cloudflareEnvironmentStatusJSON
+				if err := json.Unmarshal([]byte(out), &doc); err != nil {
+					t.Fatalf("decode JSON: %v\n%s", err, out)
+				}
+				if doc.Management != tc.management || doc.PendingApprovalID != "" || !slices.Equal(doc.RecoverySteps, recovery) {
+					t.Fatalf("management=%q pending_approval_id=%q recovery=%q, want %q, none and %q",
+						doc.Management, doc.PendingApprovalID, doc.RecoverySteps, tc.management, recovery)
+				}
+			})
+		}
 	}
 }

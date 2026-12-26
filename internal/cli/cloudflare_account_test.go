@@ -225,7 +225,9 @@ func accountChangeFixture(t *testing.T, agent *fakeConnectAgent) (cfg string, fa
 }
 
 func TestConnectAccountChangedDuringAuthorization(t *testing.T) {
-	const want = "Cloudflare account changed during authorization. Review and run kedgr cloudflare connect again."
+	want := func(cfg string) string {
+		return `Cloudflare account changed during authorization. Review and run kedgr cloudflare connect --context shop/prod --config "` + cfg + `" again.`
+	}
 	t.Run("after planning", func(t *testing.T) {
 		agent := newFakeConnectAgent(t, "shop", "prod")
 		cfg, fake := accountChangeFixture(t, agent)
@@ -242,8 +244,8 @@ func TestConnectAccountChangedDuringAuthorization(t *testing.T) {
 		before := len(fake.Calls())
 		var out, errs bytes.Buffer
 		outcome, err := connectCloudflare(ctx, target, plan, flags, &out, &errs)
-		if err == nil || err.Error() != want || outcome.State != "refused" {
-			t.Errorf("outcome %+v error %v, want a refusal with %q", outcome, err, want)
+		if err == nil || err.Error() != want(cfg) || outcome.State != "refused" {
+			t.Errorf("outcome %+v error %v, want a refusal with %q", outcome, err, want(cfg))
 		}
 		assertNoCredentialIssued(t, agent, fake.Calls()[before:])
 	})
@@ -253,8 +255,8 @@ func TestConnectAccountChangedDuringAuthorization(t *testing.T) {
 		cfg, fake := accountChangeFixture(t, agent)
 		before := len(fake.Calls())
 		var out, errs bytes.Buffer
-		if code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs); code == 0 || !strings.Contains(errs.String(), want) {
-			t.Errorf("exit %d, want a refusal with %q\nstdout: %s\nstderr: %s", code, want, out.String(), errs.String())
+		if code := runCloudflareConnect([]string{"--context", "shop/prod", "--config", cfg, "--confirm", "shop/prod"}, &out, &errs); code == 0 || !strings.Contains(errs.String(), want(cfg)) {
+			t.Errorf("exit %d, want a refusal with %q\nstdout: %s\nstderr: %s", code, want(cfg), out.String(), errs.String())
 		}
 		if !strings.Contains(out.String(), "Shop (acct-shop)") {
 			t.Errorf("the plan before the authorization does not name acct-shop: %s", out.String())

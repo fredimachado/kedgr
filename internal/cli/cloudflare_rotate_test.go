@@ -1503,7 +1503,7 @@ func TestCloudflareRotationAndDisconnectResumeRouting(t *testing.T) {
 		if strings.Contains(out.String()+errs.String(), "connect --resume") {
 			t.Fatalf("held rotation resume directed operator to connect --resume:\n%s", out.String())
 		}
-		if !strings.Contains(out.String(), "kedgr cloudflare rotate --context shop/prod --resume") {
+		if !strings.Contains(out.String(), inJSON(`kedgr cloudflare rotate --context shop/prod --config "`+cfg+`" --resume`)) {
 			t.Fatalf("held rotation resume missing rotate --resume guidance:\n%s", out.String())
 		}
 
@@ -1598,7 +1598,7 @@ func TestCloudflareRotationAndDisconnectResumeRouting(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("connect --resume on rotation attempt exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
 		}
-		if !strings.Contains(out.String()+errs.String(), "kedgr cloudflare rotate --context shop/prod --resume") {
+		if !strings.Contains(out.String()+errs.String(), inJSON(`kedgr cloudflare rotate --context shop/prod --config "`+cfg+`" --resume`)) {
 			t.Fatalf("expected rotate --resume guidance, got out=%q err=%q", out.String(), errs.String())
 		}
 		if len(fake.Calls()) != beforeCalls || len(agent.secretPosts) != 0 || len(agent.secretDeletes) != 0 {
@@ -1663,7 +1663,7 @@ func TestCloudflareRotationAndDisconnectResumeRouting(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("connect --resume on disconnect attempt exit=%d, want 1 (out=%q err=%q)", code, out.String(), errs.String())
 		}
-		if !strings.Contains(out.String()+errs.String(), "kedgr cloudflare disconnect --context shop/prod --resume") {
+		if !strings.Contains(out.String()+errs.String(), inJSON(`kedgr cloudflare disconnect --context shop/prod --config "`+cfg+`" --resume`)) {
 			t.Fatalf("expected disconnect --resume guidance, got out=%q err=%q", out.String(), errs.String())
 		}
 		if len(fake.Calls()) != beforeCalls || len(agent.secretPosts) != 0 || len(agent.secretDeletes) != 0 {

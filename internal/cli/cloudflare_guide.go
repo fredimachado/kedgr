@@ -108,8 +108,10 @@ func cloudflareGuideInteractive(out, errout io.Writer) bool {
 	return cloudflareCanAsk(out) && cloudflareIsTTY(errout)
 }
 
-func cloudflareGuideRecovery(recovery string, location agentclient.ChoiceValue) string {
-	return strings.ReplaceAll(recovery, " --resume", " --resume"+givenConfig(location))
+// cloudflareSelectors is what a printed kedgr cloudflare command needs to act on this target. It is never the value of
+// --confirm or of a confirmation prompt, which stays PROJECT/ENV.
+func cloudflareSelectors(target cloudflareTarget) string {
+	return " --context " + target.agent.Project + "/" + target.agent.Env + givenConfig(target.selection.location)
 }
 
 // givenConfig is what a printed command needs to select the configuration the operator gave with --config. The operator
@@ -173,7 +175,7 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 		return guideFailed, err
 	}
 	if target.status.Mode != "missing" || target.status.Current != nil || target.status.Previous != nil {
-		return guideFailed, errors.New("a Cloudflare credential is already stored; use kedgr cloudflare connect to review it")
+		return guideFailed, fmt.Errorf("a Cloudflare credential is already stored; use kedgr cloudflare connect%s to review it", cloudflareSelectors(target))
 	}
 	mgr, err := cloudflareSessionProvider()
 	if err != nil {
@@ -232,13 +234,9 @@ func configureCloudflareCredential(ctx context.Context, in cloudflareGuideInput)
 	}
 	flags.dryRun = false
 	if plan.Action != "create" {
-		return guideFailed, errors.New("the Cloudflare credential state changed; use kedgr cloudflare connect to review it")
+		return guideFailed, fmt.Errorf("the Cloudflare credential state changed; use kedgr cloudflare connect%s to review it", cloudflareSelectors(target))
 	}
 	outcome, err := connectCloudflare(ctx, target, plan, flags, in.Out, in.Errout)
-	outcome.Recovery = cloudflareGuideRecovery(outcome.Recovery, capture.location)
-	if err != nil {
-		err = errors.New(cloudflareGuideRecovery(err.Error(), capture.location))
-	}
 	if capture.outcome != nil {
 		*capture.outcome = outcome
 	}

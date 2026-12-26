@@ -176,7 +176,7 @@ func TestSetupCloudflareLaterAndHeldNextSteps(t *testing.T) {
 				if mode == "uncertain" {
 					want = "uncertain"
 				}
-				if !strings.Contains(out+errs, want) || !strings.Contains(out, "kedgr cloudflare connect --context shop/prod --resume") || !strings.Contains(out, "finish Cloudflare credential configuration:") || strings.Contains(out, "set the secrets the manifest names:") {
+				if !strings.Contains(out+errs, want) || !strings.Contains(out, "kedgr cloudflare connect --context shop/prod --config "+shellDoubleQuote(f.guide.cfg)+" --resume") || !strings.Contains(out, "finish Cloudflare credential configuration:") || strings.Contains(out, "set the secrets the manifest names:") {
 					t.Fatal("recovery lost or replaced by ordinary secret instructions: " + out + errs)
 				}
 			}

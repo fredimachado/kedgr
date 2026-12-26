@@ -147,15 +147,15 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 			Action: "disconnect",
 		}, nil
 	case "pending":
-		rec := "run kedgr cloudflare disconnect --context " + wantConfirm + " --resume"
+		rec := "run kedgr cloudflare disconnect" + cloudflareSelectors(target) + " --resume"
 		if st.Previous != nil && cloudflare.ValidResourceID(st.Previous.ID) {
 			rec += " (or --mark-retired " + st.Previous.ID + " if already deleted)"
 		}
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "retirement_pending", rec, cloudflareOutcome{RetirementPending: true}),
-			errors.New("detached Cloudflare credential is still awaiting retirement; run kedgr cloudflare disconnect --resume")
+			fmt.Errorf("detached Cloudflare credential is still awaiting retirement; run kedgr cloudflare disconnect%s --resume", cloudflareSelectors(target))
 	case "managed":
 		if st.Previous != nil {
-			rec := "run kedgr cloudflare rotate --context " + wantConfirm + " --resume"
+			rec := "run kedgr cloudflare rotate" + cloudflareSelectors(target) + " --resume"
 			if cloudflare.ValidResourceID(st.Previous.ID) {
 				rec += " (or --mark-retired " + st.Previous.ID + " if already deleted)"
 			}
@@ -214,19 +214,19 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 	approvals, err := fetchCloudflareApprovals(ctx, agentHTTP, target.agent)
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-				"retry kedgr cloudflare disconnect --context "+wantConfirm+" when the agent approval inventory is available",
+				"retry kedgr cloudflare disconnect"+cloudflareSelectors(target)+" when the agent approval inventory is available",
 				cloudflareOutcome{Installed: true}),
 			errors.New("agent approval inventory could not be read before disconnect")
 	}
 	pending, apStateErr := firstPendingEnvironmentApproval(approvals)
 	if apStateErr != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-				"inspect approvals for "+wantConfirm+" before retrying kedgr cloudflare disconnect --context "+wantConfirm,
+				"inspect approvals for "+wantConfirm+" before retrying kedgr cloudflare disconnect"+cloudflareSelectors(target),
 				cloudflareOutcome{Installed: true}),
 			apStateErr
 	}
 	if pending != nil {
-		return blockedPendingApprovalDisconnect(plan, wantConfirm, pending, secrets)
+		return blockedPendingApprovalDisconnect(plan, target, pending, secrets)
 	}
 
 	if f.confirm == "" {
@@ -271,24 +271,24 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 		freshStatus.Previous != nil ||
 		len(freshStatus.Dependencies) > 0 {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "refused", "", cloudflareOutcome{Installed: freshStatus.Current != nil}),
-			errors.New("environment credential state or dependencies changed after confirmation; review and run kedgr cloudflare disconnect again")
+			fmt.Errorf("environment credential state or dependencies changed after confirmation; review and run kedgr cloudflare disconnect%s again", cloudflareSelectors(target))
 	}
 	freshApprovals, err := fetchCloudflareApprovals(ctx, agentHTTP, target.agent)
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-				"retry kedgr cloudflare disconnect --context "+wantConfirm,
+				"retry kedgr cloudflare disconnect"+cloudflareSelectors(target),
 				cloudflareOutcome{Installed: true}),
 			errors.New("agent approval inventory could not be read after confirmation")
 	}
 	pending, apStateErr = firstPendingEnvironmentApproval(freshApprovals)
 	if apStateErr != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-				"inspect approvals for "+wantConfirm+" before retrying kedgr cloudflare disconnect --context "+wantConfirm,
+				"inspect approvals for "+wantConfirm+" before retrying kedgr cloudflare disconnect"+cloudflareSelectors(target),
 				cloudflareOutcome{Installed: true}),
 			apStateErr
 	}
 	if pending != nil {
-		return blockedPendingApprovalDisconnect(plan, wantConfirm, pending, secrets)
+		return blockedPendingApprovalDisconnect(plan, target, pending, secrets)
 	}
 
 	// Persist durable local attempt synchronously BEFORE sending DELETE secrets/{name}.
@@ -334,7 +334,6 @@ func sendCloudflareDetach(
 	secrets []string,
 ) (cloudflarePlan, cloudflareOutcome, error) {
 	plan := baseRotatePlan(target)
-	wantConfirm := target.agent.Project + "/" + target.agent.Env
 	expectedRev := attempt.ExpectedRevision
 	reqBody := api.SecretRequest{
 		Cloudflare: &api.CloudflareSecretChange{
@@ -360,7 +359,7 @@ func sendCloudflareDetach(
 		held, ok := decodeCloudflareDetachHeld(agentRes.Data, preDetachStatus.SecretName, attempt.ID, attempt.TokenID, secrets)
 		if !ok {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-					"run kedgr cloudflare disconnect --context "+wantConfirm+" --resume to reconcile detachment",
+					"run kedgr cloudflare disconnect"+cloudflareSelectors(target)+" --resume to reconcile detachment",
 					cloudflareOutcome{Installed: true}),
 				errors.New("invalid agent detach approval response")
 		}
@@ -368,7 +367,7 @@ func sendCloudflareDetach(
 		attempt.Phase = cloudflareAttemptPhaseDetachHeld
 		if wErr := cloudflareWriteAttempt(attemptDir, *attempt); wErr != nil {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-					fmt.Sprintf("approve %s and run kedgr cloudflare disconnect --context %s --resume", held.ID, wantConfirm),
+					fmt.Sprintf("approve %s and run kedgr cloudflare disconnect%s --resume", held.ID, cloudflareSelectors(target)),
 					cloudflareOutcome{Installed: true, ApprovalID: held.ID}),
 				errors.New("record Cloudflare detach approval ID")
 		}
@@ -377,7 +376,7 @@ func sendCloudflareDetach(
 			Action:     "disconnect",
 			Installed:  true,
 			ApprovalID: held.ID,
-			Recovery:   fmt.Sprintf("approve %s and run kedgr cloudflare disconnect --context %s --resume", held.ID, wantConfirm),
+			Recovery:   fmt.Sprintf("approve %s and run kedgr cloudflare disconnect%s --resume", held.ID, cloudflareSelectors(target)),
 		}, nil
 
 	case http.StatusOK:
@@ -405,11 +404,10 @@ func confirmDetachedAndRetire(
 	out io.Writer,
 ) (cloudflarePlan, cloudflareOutcome, error) {
 	plan := baseRotatePlan(target)
-	wantConfirm := target.agent.Project + "/" + target.agent.Env
 	postDetach, err := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, preDetachStatus.SecretName)
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-				"run kedgr cloudflare disconnect --context "+wantConfirm+" --resume to confirm detachment and retire the previous credential",
+				"run kedgr cloudflare disconnect"+cloudflareSelectors(target)+" --resume to confirm detachment and retire the previous credential",
 				cloudflareOutcome{RetirementPending: true}),
 			errors.New("Cloudflare credential status re-read failed after detachment") //nolint:staticcheck // Cloudflare is a proper name.
 	}
@@ -422,14 +420,14 @@ func confirmDetachedAndRetire(
 	}
 	if postDetach.Mode != "pending" || postDetach.Current != nil || postDetach.Previous == nil || postDetach.Previous.ID != attempt.PreviousTokenID {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-				"run kedgr cloudflare disconnect --context "+wantConfirm+" --resume to inspect detachment state",
+				"run kedgr cloudflare disconnect"+cloudflareSelectors(target)+" --resume to inspect detachment state",
 				cloudflareOutcome{Installed: postDetach.Current != nil, RetirementPending: postDetach.Previous != nil}),
 			errors.New("agent status did not confirm expected detached Cloudflare credential")
 	}
 	attempt.Phase = cloudflareAttemptPhaseDetached
 	if wErr := cloudflareWriteAttempt(attemptDir, *attempt); wErr != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "retirement_pending",
-				"run kedgr cloudflare disconnect --context "+wantConfirm+" --resume to retire previous credential",
+				"run kedgr cloudflare disconnect"+cloudflareSelectors(target)+" --resume to retire previous credential",
 				cloudflareOutcome{RetirementPending: true}),
 			errors.New("persist detached Cloudflare attempt state before provider deletion")
 	}
@@ -450,7 +448,6 @@ func settleLostDetach(
 	secrets []string,
 ) (cloudflarePlan, cloudflareOutcome, error) {
 	plan := baseRotatePlan(target)
-	wantConfirm := target.agent.Project + "/" + target.agent.Env
 	fresh, err := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, preDetachStatus.SecretName)
 	if err == nil &&
 		fresh.Mode == "pending" &&
@@ -462,7 +459,7 @@ func settleLostDetach(
 		attempt.Phase = cloudflareAttemptPhaseDetached
 		if wErr := cloudflareWriteAttempt(attemptDir, *attempt); wErr != nil {
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "retirement_pending",
-					"run kedgr cloudflare disconnect --context "+wantConfirm+" --resume",
+					"run kedgr cloudflare disconnect"+cloudflareSelectors(target)+" --resume",
 					cloudflareOutcome{RetirementPending: true}),
 				errors.New("persist detached Cloudflare attempt state before provider deletion")
 		}
@@ -472,7 +469,7 @@ func settleLostDetach(
 	_ = cause
 	_ = secrets
 	return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-			"run kedgr cloudflare disconnect --context "+wantConfirm+" --resume to reconcile detachment",
+			"run kedgr cloudflare disconnect"+cloudflareSelectors(target)+" --resume to reconcile detachment",
 			cloudflareOutcome{Installed: preDetachStatus.Current != nil}),
 		errors.New("Cloudflare credential detachment outcome is uncertain") //nolint:staticcheck // Cloudflare is a proper name.
 }
@@ -504,7 +501,7 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 	freshStatus, err := fetchAuthoritativeCloudflareStatus(ctx, agentHTTP, target, target.status.SecretName)
 	if err != nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-				"retry kedgr cloudflare disconnect --context "+wantConfirm+" --resume when the agent is available",
+				"retry kedgr cloudflare disconnect"+cloudflareSelectors(target)+" --resume when the agent is available",
 				cloudflareOutcome{}),
 			errors.New("Cloudflare credential status could not be confirmed") //nolint:staticcheck // Cloudflare is a proper name.
 	}
@@ -525,7 +522,7 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 			if freshStatus.Mode == "pending" && freshStatus.Current == nil && freshStatus.Previous != nil {
 				if bindErr := checkAttemptRetirementBinding(freshStatus, &a); bindErr != nil {
 					return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-							"inspect status and Cloudflare account before retrying kedgr cloudflare disconnect --context "+wantConfirm+" --resume",
+							"inspect status and Cloudflare account before retrying kedgr cloudflare disconnect"+cloudflareSelectors(target)+" --resume",
 							cloudflareOutcome{RetirementPending: true}),
 						bindErr
 				}
@@ -535,7 +532,7 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 				}
 				if wErr := cloudflareWriteAttempt(attemptDir, a); wErr != nil {
 					return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "retirement_pending",
-							"run kedgr cloudflare disconnect --context "+wantConfirm+" --resume",
+							"run kedgr cloudflare disconnect"+cloudflareSelectors(target)+" --resume",
 							cloudflareOutcome{RetirementPending: true}),
 						errors.New("persist detached Cloudflare attempt state before provider deletion")
 				}
@@ -546,14 +543,14 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 			approvals, apErr := fetchCloudflareApprovals(ctx, agentHTTP, target.agent)
 			if apErr != nil {
 				return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-						"retry kedgr cloudflare disconnect --context "+wantConfirm+" --resume when the agent approval inventory is available",
+						"retry kedgr cloudflare disconnect"+cloudflareSelectors(target)+" --resume when the agent approval inventory is available",
 						cloudflareOutcome{Installed: freshStatus.Current != nil, ApprovalID: a.ApprovalID}),
 					errors.New("agent approval inventory could not be read")
 			}
 			matchedAp, ambiguous := findDetachApproval(approvals, a.SecretName, a.ID, a.ApprovalID)
 			if ambiguous {
 				return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-						fmt.Sprintf("inspect approvals for %s before retrying kedgr cloudflare disconnect --context %s --resume", wantConfirm, wantConfirm),
+						fmt.Sprintf("inspect approvals for %s before retrying kedgr cloudflare disconnect%s --resume", wantConfirm, cloudflareSelectors(target)),
 						cloudflareOutcome{Installed: freshStatus.Current != nil, ApprovalID: a.ApprovalID}),
 					errors.New("agent approval inventory returned conflicting or unresolved detach approval records")
 			}
@@ -571,17 +568,17 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 						Action:     "disconnect",
 						Installed:  freshStatus.Current != nil,
 						ApprovalID: matchedAp.ID,
-						Recovery:   fmt.Sprintf("approve %s and run kedgr cloudflare disconnect --context %s --resume", matchedAp.ID, wantConfirm),
+						Recovery:   fmt.Sprintf("approve %s and run kedgr cloudflare disconnect%s --resume", matchedAp.ID, cloudflareSelectors(target)),
 					}, nil
 				case "approved":
 					return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-							fmt.Sprintf("approval %s is marked approved but credential is still active; retry kedgr cloudflare disconnect --context %s --resume", matchedAp.ID, wantConfirm),
+							fmt.Sprintf("approval %s is marked approved but credential is still active; retry kedgr cloudflare disconnect%s --resume", matchedAp.ID, cloudflareSelectors(target)),
 							cloudflareOutcome{Installed: freshStatus.Current != nil, ApprovalID: matchedAp.ID}),
 						errors.New("detach approval is marked approved, but managed credential is still active on agent")
 				case "rejected", "expired", "failed":
 					removeCloudflareAttempt(attemptDir, a.ID) //nolint:errcheck // Terminal decision confirmed no detach committed.
 					return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "refused",
-							"run kedgr cloudflare disconnect --context "+wantConfirm+" to start a new disconnect request if desired",
+							"run kedgr cloudflare disconnect"+cloudflareSelectors(target)+" to start a new disconnect request if desired",
 							cloudflareOutcome{Installed: freshStatus.Current != nil, ApprovalID: matchedAp.ID}),
 						fmt.Errorf("Cloudflare detach approval %s ended with status %s; active credential was left unchanged", matchedAp.ID, matchedAp.Status) //nolint:staticcheck // Cloudflare is a proper name.
 				}
@@ -601,7 +598,7 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 				}
 			}
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-					"inspect status and retry kedgr cloudflare disconnect --context "+wantConfirm+" --resume",
+					"inspect status and retry kedgr cloudflare disconnect"+cloudflareSelectors(target)+" --resume",
 					cloudflareOutcome{Installed: freshStatus.Current != nil, ApprovalID: a.ApprovalID}),
 				errors.New("Cloudflare credential detachment outcome is still uncertain") //nolint:staticcheck // Cloudflare is a proper name.
 
@@ -617,7 +614,7 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 			if freshStatus.Previous != nil {
 				if bindErr := checkAttemptRetirementBinding(freshStatus, &a); bindErr != nil {
 					return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-							"inspect status and Cloudflare account before retrying kedgr cloudflare disconnect --context "+wantConfirm+" --resume",
+							"inspect status and Cloudflare account before retrying kedgr cloudflare disconnect"+cloudflareSelectors(target)+" --resume",
 							cloudflareOutcome{RetirementPending: true}),
 						bindErr
 				}
@@ -659,7 +656,7 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 // refuseUnfinishedCloudflareAttempt names the command that settles attempt, because only the command of the attempt's
 // own action does. The attempt stays as it is.
 func refuseUnfinishedCloudflareAttempt(plan cloudflarePlan, target cloudflareTarget, attempt cloudflareAttempt, established cloudflareOutcome) (cloudflarePlan, cloudflareOutcome, error) {
-	cmd := attemptResumeCommand(attempt, target.agent.Project+"/"+target.agent.Env+givenConfig(target.selection.location))
+	cmd := attemptResumeCommand(attempt, target)
 	return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "unfinished_attempt", "run "+cmd+" to reconcile the unfinished operation", established),
 		fmt.Errorf("an unfinished Cloudflare credential attempt exists for this environment; run %s first", cmd)
 }
@@ -684,10 +681,11 @@ func safeCloudflareDependencies(deps []string) []string {
 	return out
 }
 
-func blockedPendingApprovalDisconnect(plan cloudflarePlan, wantConfirm string, pending *api.ApprovalInfo, secrets []string) (cloudflarePlan, cloudflareOutcome, error) {
+func blockedPendingApprovalDisconnect(plan cloudflarePlan, target cloudflareTarget, pending *api.ApprovalInfo, secrets []string) (cloudflarePlan, cloudflareOutcome, error) {
+	wantConfirm := target.agent.Project + "/" + target.agent.Env
 	if !validSafeApprovalID(pending.ID, secrets) {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "uncertain",
-				"inspect approvals for "+wantConfirm+" before retrying kedgr cloudflare disconnect --context "+wantConfirm,
+				"inspect approvals for "+wantConfirm+" before retrying kedgr cloudflare disconnect"+cloudflareSelectors(target),
 				cloudflareOutcome{Installed: true}),
 			errors.New("agent approval inventory returned an invalid pending approval ID")
 	}
