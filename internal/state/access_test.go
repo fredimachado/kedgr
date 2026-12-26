@@ -330,6 +330,9 @@ func TestAccessRevocationState(t *testing.T) {
 		}
 	}
 	want(b, elsewhere)
+	if err := s.SetAccessGuard(ctx, op.ID, AccessGuard{"acct", "tunnel-1", "api.example.com", "fixture", "aud-1"}); err != nil {
+		t.Fatal(err)
+	}
 	copied := filepath.Join(t.TempDir(), "snapshot.db")
 	if _, err := s.Snapshot(ctx, copied); err != nil {
 		t.Fatal(err)
@@ -339,9 +342,9 @@ func TestAccessRevocationState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	var n int
-	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM ingress_access_revocations WHERE environment='test'`).Scan(&n); err != nil || n != 2 {
-		t.Errorf("snapshot holds %d revocations, error %v, want 2", n, err)
+	var n, guards int
+	if err := db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM ingress_access_revocations WHERE environment='test'), (SELECT count(*) FROM ingress_access_guards WHERE environment='test' AND audience='aud-1')`).Scan(&n, &guards); err != nil || n != 2 || guards != 1 {
+		t.Errorf("snapshot holds %d revocations and %d guards, error %v, want 2 and 1", n, guards, err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -354,6 +357,69 @@ func TestAccessRevocationState(t *testing.T) {
 			want()
 		} else {
 			want(b, elsewhere)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestAccessGuardState checks that a remembered guard needs the lock, replaces its whole pair, belongs to exactly one
+// environment, account and tunnel, and survives clearing the ingress without counting as outstanding work.
+func TestAccessGuardState(t *testing.T) {
+	s, dir, key := testStore(t)
+	ctx := t.Context()
+	want := func(tunnel string, guards ...AccessGuard) {
+		t.Helper()
+		if got, err := s.AccessGuards(ctx, "acct", tunnel); err != nil || !slices.Equal(got, guards) {
+			t.Fatalf("guards of %s = %+v, error %v, want %+v", tunnel, got, err, guards)
+		}
+	}
+	api := AccessGuard{"acct", "tunnel-1", "api.example.com", "fixture", "aud-1"}
+	if err := s.SetAccessGuard(ctx, "missing", api); !errors.Is(err, ErrConflict) {
+		t.Errorf("recording without the lock: error %v, want ErrConflict", err)
+	}
+	op := openIngressOp(t, s, "apply")
+	if err := s.SetIngress(ctx, op.ID, IngressState{AccountID: "acct", APITokenSecret: "CF", TunnelID: "tunnel-1", TunnelName: "demo-test"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []AccessGuard{
+		{"", "tunnel-1", "api.example.com", "fixture", "aud-1"}, {"acct", "", "api.example.com", "fixture", "aud-1"}, {"acct", "tunnel-1", "", "fixture", "aud-1"},
+		{"acct", "tunnel-1", "api.example.com", "", "aud-1"}, {"acct", "tunnel-1", "api.example.com", "fixture", ""}, {"acct", "tunnel-1", "api.example.com", "fixture", "aud 1"},
+	} {
+		if err := s.SetAccessGuard(ctx, op.ID, bad); err == nil {
+			t.Errorf("guard %q accepted", bad)
+		}
+	}
+	want("tunnel-1")
+	replaced, web, elsewhere := api, api, api
+	replaced.TeamName, replaced.Audience = "renamed", "aud-2"
+	web.Hostname, elsewhere.TunnelID = "web.example.com", "tunnel-2"
+	for _, g := range []AccessGuard{web, api, elsewhere, replaced} {
+		if err := s.SetAccessGuard(ctx, op.ID, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want("tunnel-1", replaced, web)
+	want("tunnel-2", elsewhere)
+	if got, err := s.CloudflareAccessOutstanding(ctx); err != nil || got {
+		t.Errorf("outstanding with only guards = %v, error %v", got, err)
+	}
+	if err := s.ClearIngress(ctx, op.ID); err != nil {
+		t.Errorf("clearing the ingress with only guards: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range []string{"other", "test"} {
+		var err error
+		if s, err = Open(dir, key, env); err != nil {
+			t.Fatal(err)
+		}
+		if env == "other" {
+			want("tunnel-1")
+		} else {
+			want("tunnel-1", replaced, web)
 		}
 		if err := s.Close(); err != nil {
 			t.Fatal(err)

@@ -41,6 +41,14 @@ type AccessRevocation struct {
 	AccountID, AppID string
 }
 
+// AccessGuard is the pair an Access guard Kedgr put on the rule of a hostname on one tunnel requires. It outlives the
+// hostname's application row, so the guard is still known as Kedgr's on a rule Kedgr released, or after the application
+// was replaced. It is memory only: it is no outstanding work and says nothing about whether the hostname is protected.
+type AccessGuard struct {
+	AccountID, TunnelID, Hostname string
+	TeamName, Audience            string
+}
+
 var errAccessOutstanding = errors.New("access cleanup outstanding")
 
 type accessOutstandingCounts struct {
@@ -322,6 +330,43 @@ func (s *Store) RequireAccessRevocations(ctx context.Context, opID string, rows 
 // It is not an error when there is none. It requires the environment lock to be held by opID.
 func (s *Store) CompleteAccessRevocation(ctx context.Context, opID string, r AccessRevocation) error {
 	return s.deleteAccessRow(ctx, opID, `DELETE FROM ingress_access_revocations WHERE environment=? AND account_id=? AND app_id=?`, r.AccountID, r.AppID)
+}
+
+// AccessGuards returns the guards remembered for one tunnel of an account, ordered by hostname.
+func (s *Store) AccessGuards(ctx context.Context, accountID, tunnelID string) ([]AccessGuard, error) {
+	rows, err := s.query(ctx, `SELECT account_id,tunnel_id,hostname,team_name,audience FROM ingress_access_guards WHERE environment=? AND account_id=? AND tunnel_id=? ORDER BY hostname`, s.env, accountID, tunnelID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AccessGuard
+	for rows.Next() {
+		var g AccessGuard
+		if err = rows.Scan(&g.AccountID, &g.TunnelID, &g.Hostname, &g.TeamName, &g.Audience); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// SetAccessGuard remembers g for its account, tunnel and hostname, replacing the older pair as a whole. Only a guard
+// read from the tunnel that requires exactly the pair of an application Kedgr created or took over may be stored: it is
+// later enough to remove that guard. It requires the environment lock to be held by opID.
+func (s *Store) SetAccessGuard(ctx context.Context, opID string, g AccessGuard) error {
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = owned(ctx, tx, s.env, opID); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO ingress_access_guards(environment,account_id,tunnel_id,hostname,team_name,audience) VALUES(?,?,?,?,?,?) ON CONFLICT(environment,account_id,tunnel_id,hostname) DO UPDATE SET team_name=excluded.team_name,audience=excluded.audience`,
+		s.env, g.AccountID, g.TunnelID, g.Hostname, g.TeamName, g.Audience); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) deleteAccessRow(ctx context.Context, opID, query string, key ...any) error {
