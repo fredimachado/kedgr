@@ -389,7 +389,7 @@ func TestAccessPreparationFailurePublishesNothing(t *testing.T) {
 			func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, true, "PUT", "apps/", 500, errAccessUpdate, []string{"policy_create", "injected_failure"}},
 		{"revocation", func(t *testing.T, f *ingressFixture) {
 			f.applyIngress("protect-api", manifestOf(t, ab, "", imageApp("api", "family", "api.example.com"), imageApp("web", "", "web.example.com")))
-		}, func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, false, "POST", "apps/", 500, errAccessRevoke, []string{"policy_update", "injected_failure"}},
+		}, func(t *testing.T) manifest.Manifest { return bothProtected(t, a, "") }, false, "POST", "apps/", 500, errAccessRevoke, []string{"policy_update", "injected_failure", "app_create"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newIngressFixture(t)
