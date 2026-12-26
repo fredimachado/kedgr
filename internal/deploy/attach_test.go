@@ -541,7 +541,7 @@ func TestComposeNeedsItsServerActive(t *testing.T) {
 						case nodes.err != nil:
 							want = errPlacementCheck.Text() // finding server b needs the list, as before
 						case tc.name == "node missing" && name == "b":
-							want = "app db: server b has not joined the cluster"
+							want = "app db: server b has not joined the cluster; set it up with kedgr setup"
 						case name == "b" && app.config == configJoined:
 							want = wantText(tc.want, "b")
 						}

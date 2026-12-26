@@ -413,7 +413,7 @@ func TestAJobIsFreedWhenItsServerIsGone(t *testing.T) {
 		nodes []engine.Node
 		want  string
 	}{
-		{"it left the cluster", []engine.Node{jobNode("n1", "a")}, "failed: app db: server b has not joined the cluster"},
+		{"it left the cluster", []engine.Node{jobNode("n1", "a")}, "failed: app db: server b has not joined the cluster; set it up with kedgr setup"},
 		{"it is not registered", []engine.Node{jobNode("n1", "a"), jobNode("n3", "b")}, "failed: server b has no kedgr node"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

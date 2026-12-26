@@ -39,7 +39,7 @@ func TestRoleHostFollowsPlacement(t *testing.T) {
 		{"on labels", onLabels(api), "", "b", ""},
 		{"on labels, the first server down", onLabels(api), "n2", "c", ""},
 		{"anywhere", nil, "", "a", ""},
-		{"on a server that has not joined", onServer("x"), "", "", "app web: server x has not joined the cluster"},
+		{"on a server that has not joined", onServer("x"), "", "", "app web: server x has not joined the cluster; set it up with kedgr setup"},
 		{"on labels no server has", onLabels(map[string]string{"tier": "none"}), "", "", "app web role web: no ready, active server matches its placement"},
 		{"on a server that is down", onServer("b"), "n2", "", "server b is unreachable"},
 	} {

@@ -95,9 +95,10 @@ func ServerNotJoined(app, server string) Reason {
 		return Fixed(PlacementCheckFailed)
 	}
 	return Reason{
-		code: PlacementServerNotJoined,
-		text: "app " + app + ": server " + server + " has not joined the cluster",
-		kind: actionable,
+		code:   PlacementServerNotJoined,
+		text:   "app " + app + ": server " + server + " has not joined the cluster; " + serverMissingLabelAdvice,
+		advice: serverMissingLabelAdvice,
+		kind:   actionable,
 	}
 }
 

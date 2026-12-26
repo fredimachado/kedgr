@@ -203,7 +203,7 @@ func TestPlacementCheckRefusesBeforeAnyChange(t *testing.T) {
 		fault  error
 		refuse string
 	}{
-		{"a server that has not joined", placedManifest(onServer("e"), true), nil, "app web: server e has not joined the cluster"},
+		{"a server that has not joined", placedManifest(onServer("e"), true), nil, "app web: server e has not joined the cluster; set it up with kedgr setup"},
 		{"a server without its label", placedManifest(onServer("c"), true), nil, "app web: server c has no kedgr.server label; set it up with kedgr setup"},
 		{"labels no server has", placedManifest(onLabels(map[string]string{"tier": "gpu"}), false), nil, "app web role web: no ready, active server matches its placement"},
 		{"an unreachable server", placedManifest(onServer("b"), true), &engine.ServerError{Server: "b", Fault: engine.ServerUnreachable}, "server b is unreachable"},

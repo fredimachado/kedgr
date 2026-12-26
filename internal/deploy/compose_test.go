@@ -604,7 +604,7 @@ func TestComposeAdoptionRecordsReleaseWithoutUp(t *testing.T) {
 // A Compose adoption runs the same placement preflight in its public plan as in its operation, so both refuse an app
 // placed on a server that has not joined, with the same text, and nothing runs.
 func TestComposeAdoptionChecksPlacementInPlanAndOperation(t *testing.T) {
-	const refuse = "app db: server b has not joined the cluster"
+	const refuse = "app db: server b has not joined the cluster; set it up with kedgr setup"
 	matching := newComposeDocker(keptComposeContainer("c1", "database", "hash-0000000000000001"))
 	runner := &fakeCompose{config: configOne, hashes: hashOne}
 	c, s := composeController(t, runner, matching)
