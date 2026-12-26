@@ -677,6 +677,21 @@ shared OTP provider survive. Retained or external policy users, deployed apps
 omitted from the manifest and other environments are preserved. Cleanup left
 after a failed deletion remains retryable even when no route rows remain.
 
+An adopted rule that is released keeps the guard Kedgr put on it, so it fails
+closed. Before a run replaces or ends an application Kedgr created or took
+over, it records the guard's team and audience for the account, tunnel ID and
+hostname, provided the live rule requires exactly that pair. A later run treats
+a guard as Kedgr's when it is required and has exactly the recorded team and
+that single audience. A protected hostname then gets a new guard. A public one
+loses only the guard, without Access API calls. The plan notes and the Access
+digest carry that removal, and the rule stays adopted. This also lets a retry
+finish after a recreated application was recorded but the tunnel PUT failed.
+The guard of an adopted application is never recorded, so it stays after a
+release. A guard that matches neither the record nor the hostname's current
+application still conflicts with protection and stays on a public rule. The
+record survives removal and `destroy`, is no outstanding work and appears in no
+status.
+
 - **Kedgr only touches what it created.** A tunnel's routes are stored as one document, so Kedgr reads it, changes its own rules and writes it back with every other rule kept. It marks the DNS records it creates and never edits or deletes one without that mark. A rule or record that already matched is adopted, not created: Kedgr marks an adopted record so it can tell it from others, but remembers its old comment, and when the route goes away it releases what it adopted instead of deleting it. The adopted rule stays in the tunnel, and the adopted record stays in the zone with its old comment back. A rule or record that `--replace-existing` took over counts as Kedgr's own, because Kedgr replaced it with one it wrote.
 - **An existing route or record stops the run.** If a hostname is already routed to a different target, or its DNS name is already used by a record Kedgr did not create, the run stops and reports it. `--replace-existing` takes it over and needs an `admin` token. A route or record that already matches is adopted with no change.
 - **A rule keeps its place.** A tunnel uses the first rule that matches a request. Kedgr puts the rule of a new hostname ahead of the other rules, and later runs leave it where it is, so a run that changes nothing writes nothing to the tunnel. A rule goes back to the front when an earlier one could take its requests: a wildcard that covers its hostname, or a rule with only a path. Rules Kedgr did not write keep their order, and the tunnel's final catch-all rule stays last.

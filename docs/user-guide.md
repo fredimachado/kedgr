@@ -3257,6 +3257,32 @@ Policies still used by retained or external applications survive, as do
 routes for deployed apps omitted from the manifest and other environments'
 resources. Failed cleanup remains recorded for retry even after routes are gone.
 
+A tunnel rule Kedgr adopted stays when you drop its hostname, and it keeps the
+Access guard Kedgr put on it. The connector then refuses requests to it,
+because the application the guard names is deleted. Kedgr remembers that guard.
+Declare the hostname again on the same tunnel and Kedgr replaces the guard if
+the hostname is protected. If it is public, Kedgr removes only the guard, and
+the preview says so:
+
+```text
+<hostname> becomes public; Kedgr removes the Access guard it left on the route
+```
+
+Neither needs `--replace-existing`. In the same way, the next run finishes a
+repair that recreated a deleted application but could not update the tunnel.
+A guard that matches neither that memory nor the hostname's current application
+counts as yours. Examples are a guard for another team or audience, one with an
+extra audience, and one an older version left on a rule it had already released.
+Kedgr also does not remember the guard of an application it only adopted, so
+that guard stays after a release. A protected hostname whose guard counts as
+yours stops the run:
+
+```text
+route <hostname> has an Access guard Kedgr does not manage
+```
+
+A public one keeps the guard until you remove it in the Cloudflare dashboard.
+
 Set `tunnel` to its name and run `kedgr ingress apply --dry-run`. Routes and records that already match the manifest are adopted as they are. Only a **remotely managed** tunnel (created in the dashboard and run with a token) can be adopted. A connector you started by hand keeps working beside Kedgr's. Remove it once `ingress status` shows at least one running replica of Kedgr's connector, `running` equal to `desired` and no problem about replicas that could not be checked, so traffic never drops.
 
 To avoid granting DNS Write, create one wildcard record by hand that points at the tunnel, set `dns: false`, and Kedgr manages routes only.
