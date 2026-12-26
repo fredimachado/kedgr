@@ -449,6 +449,7 @@ const (
 	PreviousUpdateUnsettled   Code = "runtime.previous_update_unsettled"
 	ScaleUpdatePaused         Code = "scale.update_paused"
 	ScaleRollbackPaused       Code = "scale.rollback_paused"
+	ScaleHealthUnavailable    Code = "scale.health_unavailable"
 	ScaleConnectorEveryServer Code = "scale.connector_every_server"
 	ScaleRoleEveryServer      Code = "scale.role_every_server"
 
@@ -1082,6 +1083,7 @@ var fixedDefinitions = [...]fixedSpec{
 	{code: PreviousUpdateUnsettled, text: "deadline exceeded before the previous service update settled", kind: category},
 	{code: ScaleUpdatePaused, text: "the service's last update is paused; deploy or restart the app before scaling", advice: "deploy or restart the app before scaling", kind: actionable},
 	{code: ScaleRollbackPaused, text: "the service's last rollback is paused; deploy or restart the app before scaling", advice: "deploy or restart the app before scaling", kind: actionable},
+	{code: ScaleHealthUnavailable, text: "Kedgr cannot read the health of this service's containers on other servers until they carry its labels; run kedgr restart first, which replaces them, or deploy the app if the role is stopped", advice: "run kedgr restart first, which replaces them, or deploy the app if the role is stopped", kind: actionable},
 	{code: ScaleConnectorEveryServer, text: "the connector runs on every matching server; change its placement instead", advice: "change its placement instead", kind: actionable},
 	{code: ScaleRoleEveryServer, text: "the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server", advice: "set placement.per_server in the manifest to change how many run on each server", kind: actionable},
 

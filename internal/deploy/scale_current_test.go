@@ -200,25 +200,23 @@ func TestScaleRefusesACountThatChangesBeforeItsUpdate(t *testing.T) {
 	})
 }
 
-// A service without Kedgr's labels, such as an adopted one, takes the same check.
-func TestScaleChecksTheConfiguredReplicasOfAnUnlabelledService(t *testing.T) {
+// An adopted service takes the same check.
+func TestScaleChecksTheConfiguredReplicasOfAnAdoptedService(t *testing.T) {
 	for _, tc := range []struct {
 		current int
-		state   string
-		text    string
-		writes  int
+		refused string
 	}{
-		{current: 1, state: "succeeded", writes: 1},
-		{current: 2, state: "failed", text: "role web has 1 replicas, not 2; nothing was changed"},
+		{current: 1},
+		{current: 2, refused: "role web has 1 replicas, not 2; nothing was changed"},
 	} {
-		c, f := runtimeSwarmFixtureWithStore(t, openDurableStore(t))
-		op := admitSwarmRuntime(t, f, "scale")
+		c, f, _ := adoptedScaleFixture(t, 1, "")
 		synctest.Test(t, func(t *testing.T) {
-			req := scaleFrom(&tc.current, 2)
-			req.App = "app"
-			out := c.runOperation(t.Context(), op, Actor{}, req)
-			if out.State != tc.state || out.Public.Category().Text() != tc.text || f.updates != tc.writes {
-				t.Errorf("current %d: %s: %q, writes %d, want %s: %q, writes %d", tc.current, out.State, out.Public.Category().Text(), f.updates, tc.state, tc.text, tc.writes)
+			op := admitSwarmOp(t, t.Context(), c.Store, f, "scale", "scale")
+			out := c.runOperation(t.Context(), op, Actor{Admin: true}, scaleFrom(&tc.current, 2))
+			if tc.refused != "" {
+				assertScaleRefused(t, c, f, op, out, tc.refused)
+			} else if out.State != "succeeded" {
+				t.Errorf("current %d: %s: %q, want succeeded", tc.current, out.State, out.Public.Category().Text())
 			}
 		})
 	}

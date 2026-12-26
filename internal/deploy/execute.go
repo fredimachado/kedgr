@@ -585,7 +585,7 @@ func (c *Controller) restoreBeforeSpec(ctx context.Context, app string, i state.
 }
 
 // restoredGoal is what a restore of the update waits for on the service, whose spec is now restored.
-func restoredGoal(i state.Intent, restored json.RawMessage) (serviceGoal, error) {
+func (c *Controller) restoredGoal(ctx context.Context, app string, i state.Intent, restored json.RawMessage) (serviceGoal, error) {
 	var before struct {
 		TaskTemplate struct {
 			ContainerSpec struct {
@@ -602,11 +602,15 @@ func restoredGoal(i state.Intent, restored json.RawMessage) (serviceGoal, error)
 			return serviceGoal{}, errors.New("prior service health unavailable")
 		}
 	}
-	generation := specGeneration(i.Before)
-	countOnly := restoresCount(i)
-	if countOnly && generation == "" {
-		return serviceGoal{}, errors.New("prior service health unavailable")
+	if restoresCount(i) {
+		// The interrupted operation started no generation, so its ID selects no task.
+		match, err := c.retainedTaskMatch(ctx, state.Binding{App: app, Role: i.Role, Name: i.Name, ServiceID: i.ServiceID}, i.Before)
+		if err != nil {
+			return serviceGoal{}, errors.New("prior service health unavailable")
+		}
+		return rolloutGoal(match, restored, nil, true)
 	}
+	generation := specGeneration(i.Before)
 	var match candidate = taskMatch{serviceID: i.ServiceID, generation: generation}
 	if generation == "" {
 		image := before.TaskTemplate.ContainerSpec.Image
@@ -619,7 +623,7 @@ func restoredGoal(i state.Intent, restored json.RawMessage) (serviceGoal, error)
 		}
 		match = predecessorImage{id: i.ServiceID, image: image}
 	}
-	return rolloutGoal(match, restored, nil, countOnly)
+	return rolloutGoal(match, restored, nil, false)
 }
 
 func (c *Controller) restoredStartBudget(ctx context.Context, app string, i state.Intent) (startBudget, error) {
@@ -653,7 +657,7 @@ func (c *Controller) restoreUpdate(ctx context.Context, app string, i state.Inte
 	if err != nil || unwritten {
 		return err
 	}
-	goal, err := restoredGoal(i, restored)
+	goal, err := c.restoredGoal(ctx, app, i, restored)
 	if err != nil {
 		return err
 	}
