@@ -102,11 +102,13 @@ func TestUptimeRestartAllowsAllReplacementBatches(t *testing.T) {
 		parallelism int
 		ready       []time.Duration
 		allowance   time.Duration
+		action      string
 	}{
-		{"restart", 1, []time.Duration{startup, 2 * startup, 3 * startup}, 17 * time.Minute},
-		{"restart", 2, []time.Duration{startup, startup, 2 * startup}, 12 * time.Minute},
-		{"restart", 0, []time.Duration{startup, startup, startup}, 7 * time.Minute},
-		{"scale", 1, []time.Duration{startup, 2 * startup, 3 * startup, startup}, 17 * time.Minute},
+		{"restart", 1, []time.Duration{startup, 2 * startup, 3 * startup}, 17 * time.Minute, "continue"},
+		{"restart", 2, []time.Duration{startup, startup, 2 * startup}, 12 * time.Minute, "continue"},
+		{"restart", 0, []time.Duration{startup, startup, startup}, 7 * time.Minute, "continue"},
+		// A scale replaces nothing: one batch starts, and the update settings stay.
+		{"scale", 1, []time.Duration{0, 0, 0, startup}, 7 * time.Minute, ""},
 	} {
 		t.Run(tc.kind+"/"+strconv.Itoa(tc.parallelism), func(t *testing.T) {
 			s := openDurableStore(t)
@@ -128,8 +130,9 @@ func TestUptimeRestartAllowsAllReplacementBatches(t *testing.T) {
 				if err := json.Unmarshal(f.spec, &spec); err != nil || spec.Mode.Replicated == nil || spec.Mode.Replicated.Replicas != target || time.Since(start) != slices.Max(tc.ready) {
 					t.Fatalf("replica mode %+v after %s, want %d at %s: %v", spec.Mode.Replicated, time.Since(start), target, slices.Max(tc.ready), err)
 				}
-				if got := specFailureAction(f.spec); got != "continue" {
-					t.Errorf("failure action = %q, want continue: nothing resumes a paused uptime role", got)
+				// A restart sends continue: nothing resumes a paused uptime role.
+				if got := specFailureAction(f.spec); got != tc.action {
+					t.Errorf("failure action = %q, want %q", got, tc.action)
 				}
 				intents, err := s.Intents(ctx, op.ID)
 				if err != nil || len(intents) != 1 || !intents[0].Deadline.Equal(f.deadline) {

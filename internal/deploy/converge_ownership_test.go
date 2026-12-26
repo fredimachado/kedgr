@@ -478,6 +478,9 @@ var reviewedConvergenceFunctions = []string{
 	// Exec.
 	"kedgr/internal/deploy.Controller.execTarget",
 	"kedgr/internal/deploy.Controller.execute",
+	// Native pre-write and operation dispatch.
+	"kedgr/internal/deploy.Controller.inspectOperation",
+	// Exec.
 	"kedgr/internal/deploy.Controller.openExecSession",
 	// Adoption planning.
 	"kedgr/internal/deploy.Controller.plan",
@@ -485,6 +488,8 @@ var reviewedConvergenceFunctions = []string{
 	"kedgr/internal/deploy.Controller.planIngress",
 	"kedgr/internal/deploy.Controller.planOperation",
 	"kedgr/internal/deploy.Controller.planSchemaRevert",
+	// Native pre-write and operation dispatch.
+	"kedgr/internal/deploy.Controller.prepareRestartUnit",
 	// Diagnostics.
 	"kedgr/internal/deploy.Controller.readyDeployRoles",
 	"kedgr/internal/deploy.Controller.recordRolloutFailure",
@@ -501,6 +506,8 @@ var reviewedConvergenceFunctions = []string{
 	"kedgr/internal/deploy.Controller.runIngress",
 	"kedgr/internal/deploy.Controller.runOperation",
 	"kedgr/internal/deploy.Controller.runSchemaRevert",
+	// Native pre-write.
+	"kedgr/internal/deploy.Controller.scalePreflight",
 	// Ingress status.
 	"kedgr/internal/deploy.Controller.serviceReplicas",
 	// Observer internals.

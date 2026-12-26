@@ -415,6 +415,7 @@ var codesAfterLegacyFreeze = map[reason.Code]bool{
 	reason.HandoffImagesUnconfirmed:  true,
 	reason.HandoffPurgeInterrupted:   true,
 	reason.ConnectorUnconfirmed:      true,
+	reason.ScaleHealthUnavailable:    true,
 }
 
 // actionableSinceLegacyFreeze names codes that live as categories in the frozen legacy

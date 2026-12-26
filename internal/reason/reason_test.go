@@ -462,6 +462,7 @@ var expectedFixedVocabulary = [...]expectedFixedSpec{
 	{"runtime.previous_update_unsettled", "deadline exceeded before the previous service update settled", "", false},
 	{"scale.update_paused", "the service's last update is paused; deploy or restart the app before scaling", "deploy or restart the app before scaling", true},
 	{"scale.rollback_paused", "the service's last rollback is paused; deploy or restart the app before scaling", "deploy or restart the app before scaling", true},
+	{"scale.health_unavailable", "Kedgr cannot read the health of this service's containers on other servers until they carry its labels; run kedgr restart first, which replaces them, or deploy the app if the role is stopped", "run kedgr restart first, which replaces them, or deploy the app if the role is stopped", true},
 	{"scale.connector_every_server", "the connector runs on every matching server; change its placement instead", "change its placement instead", true},
 	{"scale.role_every_server", "the role runs on every matching server; set placement.per_server in the manifest to change how many run on each server", "set placement.per_server in the manifest to change how many run on each server", true},
 

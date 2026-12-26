@@ -19,6 +19,7 @@ import (
 	"kedgr/internal/jobs"
 	"kedgr/internal/logctx"
 	"kedgr/internal/manifest"
+	"kedgr/internal/nodeproto"
 	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 	"kedgr/internal/state"
@@ -28,6 +29,7 @@ var (
 	errRuntimePreviousUpdateUnsettled = reason.Fixed(reason.PreviousUpdateUnsettled)
 	errScaleUpdatePaused              = reason.Fixed(reason.ScaleUpdatePaused)
 	errScaleRollbackPaused            = reason.Fixed(reason.ScaleRollbackPaused)
+	errScaleHealthUnavailable         = reason.Fixed(reason.ScaleHealthUnavailable)
 )
 
 // runtimeSpec is the spec that a restart or a scale sends for the live spec raw, and its replica count. uptime is the role's
@@ -72,15 +74,26 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 		}
 	}
 	owner := map[string]string{"kedgr.project": project, "kedgr.environment": environment, "kedgr.app": b.App, "kedgr.role": b.Role}
+	for _, holder := range []map[string]any{spec, container} {
+		labels, ok := holder["Labels"].(map[string]any)
+		if !ok && holder["Labels"] != nil {
+			return nil, 0, errors.New("invalid labels")
+		}
+		for key, value := range owner {
+			if existing, ok := labels[key]; ok && existing != value {
+				return nil, 0, errors.New("service ownership mismatch")
+			}
+		}
+	}
+	// A scale labels only the service: Swarm replaces every task of a service whose task template changes.
 	stamped := []map[string]any{spec}
-	// A scale leaves a labelled task template as it is: Swarm replaces every task of a service whose template changes.
-	if kind != "scale" || !labelledBy(container, owner) {
+	if kind == "restart" {
 		stamped = append(stamped, container)
 		if uc, ok := spec["UpdateConfig"].(map[string]any); ok {
-			// Of these updates, only the restart of a role with a Docker health check is resumed after a pause. The others must go
-			// on by themselves.
+			// Only the restart of a role with a Docker health check is resumed after a pause. The others must go on by
+			// themselves.
 			uc["FailureAction"] = "continue"
-			if kind == "restart" && uptime == 0 && hasDeployUpdateSettings(uc) {
+			if uptime == 0 && hasDeployUpdateSettings(uc) {
 				uc["FailureAction"] = "pause"
 				// serviceSpec sends the same delay and says why. Without an order, Docker stops first.
 				if uc["Order"] != manifest.StartFirst && isZeroSpecValue(uc["Delay"]) {
@@ -92,16 +105,10 @@ func runtimeSpec(raw json.RawMessage, b state.Binding, project, environment, ope
 	for _, target := range stamped {
 		labels, ok := target["Labels"].(map[string]any)
 		if !ok {
-			if target["Labels"] != nil {
-				return nil, 0, errors.New("invalid labels")
-			}
 			labels = map[string]any{}
 			target["Labels"] = labels
 		}
 		for key, value := range owner {
-			if existing, ok := labels[key]; ok && existing != value {
-				return nil, 0, errors.New("service ownership mismatch")
-			}
 			labels[key] = value
 		}
 		labels["kedgr.operation"] = operation
@@ -149,21 +156,6 @@ func hasDeployUpdateSettings(uc map[string]any) bool {
 	return uc["Parallelism"] == json.Number("1") && isZeroSpecValue(uc["MaxFailureRatio"]) && (isZeroSpecValue(delay) || delay == own)
 }
 
-// labelledBy reports whether holder's Labels hold every label of owner with that value and a non-empty string
-// kedgr.operation. False when Labels is absent or not an object.
-func labelledBy(holder map[string]any, owner map[string]string) bool {
-	labels, ok := holder["Labels"].(map[string]any)
-	if !ok {
-		return false
-	}
-	for key, value := range owner {
-		if existing, ok := labels[key].(string); !ok || existing != value {
-			return false
-		}
-	}
-	op, ok := labels["kedgr.operation"].(string)
-	return ok && op != ""
-}
 func (c *Controller) operationBindings(ctx context.Context, app, role string) ([]state.Binding, error) {
 	if c.Store == nil || c.engine() == nil || app == "" {
 		return nil, errors.New("managed app unavailable")
@@ -223,6 +215,45 @@ func checkReplicas(spec json.RawMessage, role string, current *int) error {
 	return nil
 }
 
+// scalePreflight refuses a scale of b's service live to n replicas that must not or cannot be carried out, before anything is
+// written. The match it returns selects the tasks of live, which are also the ones the scale adds: a scale starts no
+// generation. current is the configured count the scale expects.
+func (c *Controller) scalePreflight(ctx context.Context, b state.Binding, live engine.ServiceSnapshot, n int, uptime time.Duration, current *int) (taskMatch, error) {
+	if err := checkReplicas(live.Spec, b.Role, current); err != nil {
+		return taskMatch{}, err
+	}
+	if refusal := pausedScale(classifyNative(live.UpdateStatus)); !refusal.IsZero() {
+		return taskMatch{}, refusal
+	}
+	match, err := c.retainedTaskMatch(ctx, b, live.Spec)
+	if err != nil {
+		return taskMatch{}, err
+	}
+	return match, c.checkScaleHealth(ctx, live.Spec, n, uptime)
+}
+
+// checkScaleHealth refuses a scale to n replicas whose health Kedgr could not read wherever Swarm starts them. Another
+// server's kedgr node shows no container without Kedgr's labels, and Swarm's word replaces it only for a health check in the
+// task's spec (see TaskHealthOn).
+func (c *Controller) checkScaleHealth(ctx context.Context, spec json.RawMessage, n int, uptime time.Duration) error {
+	var service struct{ TaskTemplate json.RawMessage }
+	var task struct {
+		ContainerSpec struct{ Labels map[string]string }
+	}
+	if json.Unmarshal(spec, &service) != nil || json.Unmarshal(service.TaskTemplate, &task) != nil {
+		return errors.New("invalid service task")
+	}
+	if n == 0 || uptime > 0 || nodeproto.Kedgrs(task.ContainerSpec.Labels) || hasHealthCheck(service.TaskTemplate) {
+		return nil
+	}
+	return c.withView(ctx, func(pc placementView) error {
+		if len(pc.nodes) != 1 {
+			return errScaleHealthUnavailable
+		}
+		return nil
+	})
+}
+
 func (c *Controller) inspectOperation(ctx context.Context, req Request, operation string) (state.Binding, engine.ServiceSnapshot, json.RawMessage, int, error) {
 	b, err := c.operationBinding(ctx, req.App, req.Role)
 	if err != nil {
@@ -251,8 +282,10 @@ func (c *Controller) inspectOperation(ctx context.Context, req Request, operatio
 	if err != nil {
 		return b, live, nil, 0, err
 	}
-	if err = checkReplicas(live.Spec, b.Role, req.CurrentReplicas); err != nil {
-		return b, live, nil, 0, err
+	if req.Kind == "scale" {
+		if _, err = c.scalePreflight(ctx, b, live, n, uptime, req.CurrentReplicas); err != nil {
+			return b, live, nil, 0, err
+		}
 	}
 	if isGlobalSpec(live.Spec) {
 		n, err = startupTaskCount(live)
@@ -345,16 +378,13 @@ func (c *Controller) planOperation(ctx context.Context, actor Actor, req Request
 		}
 		return Plan{}, nil
 	case "restart", "scale":
-		b, live, desired, _, err := c.inspectOperation(ctx, req, "plan")
+		b, live, _, _, err := c.inspectOperation(ctx, req, "plan")
 		if err != nil {
 			return Plan{}, err
 		}
 		plan := Plan{App: req.App, Roles: []string{b.Role}}
 		if req.Kind == "scale" {
 			last := classifyNative(live.UpdateStatus)
-			if refusal := pausedScale(live.Spec, desired, last); !refusal.IsZero() {
-				return Plan{}, refusal
-			}
 			if last == nativeUpdating || last == nativeRollingBack {
 				plan.Notes = []string{"role " + b.Role + ": the service's last update is still in progress; the scale waits for it to end"}
 			}
@@ -522,8 +552,12 @@ func (c *Controller) prepareRestartUnit(ctx context.Context, m manifest.Manifest
 	if err != nil {
 		return restartStep{}, err
 	}
-	if err = checkReplicas(live.Spec, b.Role, req.CurrentReplicas); err != nil {
-		return restartStep{}, err
+	countOnly := req.Kind == "scale"
+	match := taskMatch{serviceID: b.ServiceID, generation: opID}
+	if countOnly {
+		if match, err = c.scalePreflight(ctx, b, live, n, uptime, req.CurrentReplicas); err != nil {
+			return restartStep{}, err
+		}
 	}
 	if isGlobalSpec(live.Spec) {
 		n, err = startupTaskCount(live)
@@ -536,17 +570,11 @@ func (c *Controller) prepareRestartUnit(ctx context.Context, m manifest.Manifest
 		return restartStep{}, err
 	}
 	var replacement replacementSpec
-	fromDesired, err := startupTaskCount(live)
+	replaced, err := startupTaskCount(live)
 	if json.Unmarshal(live.Spec, &replacement) != nil || err != nil {
 		return restartStep{}, errors.New("service spec unavailable")
 	}
-	countOnly := req.Kind == "scale" && sameTaskTemplate(live.Spec, desired)
-	match, replaced := taskMatch{serviceID: b.ServiceID, generation: opID}, fromDesired
 	if countOnly {
-		// A scale of a labelled service starts no generation: the tasks it keeps and the ones it adds carry the one it runs.
-		if match.generation = specGeneration(live.Spec); match.generation == "" {
-			return restartStep{}, errGenerationUnavailable
-		}
 		replaced = 0
 	}
 	toBudget := n
@@ -682,6 +710,24 @@ func (c *Controller) boundTaskMatch(ctx context.Context, b state.Binding, raw js
 		return taskMatch{}, errors.New("applied image is not pinned")
 	}
 	return templateTaskMatch(b.ServiceID, pinned, raw), nil
+}
+
+// retainedTaskMatch is boundTaskMatch for a write that keeps the task template of b's service spec, and so its tasks.
+func (c *Controller) retainedTaskMatch(ctx context.Context, b state.Binding, spec json.RawMessage) (taskMatch, error) {
+	template, ok := taskTemplateRaw(spec)
+	if !ok {
+		return taskMatch{}, errors.New("invalid service task")
+	}
+	match, err := c.boundTaskMatch(ctx, b, template)
+	if err != nil {
+		return taskMatch{}, err
+	}
+	var task struct{ ContainerSpec struct{ Image string } }
+	if match.image != "" && (json.Unmarshal(template, &task) != nil || !samePinnedImage(match.image, task.ContainerSpec.Image)) {
+		// Changed by hand since the adoption: no task of this template matches the release's image.
+		return taskMatch{}, errors.New("service image is not the applied release's")
+	}
+	return match, nil
 }
 
 // templateTaskMatch matches the current tasks of a service without a generation label: its own, that run image with the

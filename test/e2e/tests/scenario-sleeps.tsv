@@ -29,7 +29,7 @@ test/e2e/scenarios/11-deploy-reports.sh	56	    sleep 0.25	Poll for deploy report
 test/e2e/scenarios/11-deploy-reports.sh	58	  sleep 3	Allow any additional report messages to arrive.
 test/e2e/scenarios/11-deploy-reports.sh	73	    sleep 0.25	Poll for the expected telemetry records.
 test/e2e/scenarios/11-deploy-reports.sh	165	sleep 1	Allow any extra restart records to arrive.
-test/e2e/scenarios/16-spec-from-release.sh	67	  sleep 1	Poll for the manually created service to become healthy.
+test/e2e/scenarios/16-spec-from-release.sh	74	  sleep 1	Poll for the manually created service to become healthy.
 test/e2e/scenarios/18-env-settings.sh	48	    sleep 3	Poll for the named monitor check.
 test/e2e/scenarios/18-env-settings.sh	97	sleep 65	Wait through a monitor rebuild to check rollback persistence.
 test/e2e/scenarios/19-tokens.sh	85	sleep 62	Wait for the token expiry before checking it.

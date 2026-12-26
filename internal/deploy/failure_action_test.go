@@ -12,7 +12,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
 	"kedgr/internal/state"
@@ -220,36 +219,6 @@ func specUpdateOrder(spec json.RawMessage) string {
 	}
 	_ = json.Unmarshal(spec, &v)
 	return v.UpdateConfig.Order
-}
-
-func TestFirstScaleOfAPausingAdoptedServiceFinishesAfterAFailedStart(t *testing.T) {
-	s := openDurableStore(t)
-	public, err := Request{DeployRequest: api.DeployRequest{App: "web", Adopt: true}}.publicRequest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	seedUptimeReleaseWithRequest(t, s, dockerManifest(nil), public, boundBinding("existing", "id"))
-	synctest.Test(t, func(t *testing.T) {
-		adopted := json.RawMessage(`{"Name":"existing","TaskTemplate":{"ContainerSpec":{"Image":"docker.io/example/web@` + digestOfLetter("a") + `","Healthcheck":{"Test":["CMD","true"]}},"Networks":[{"Target":"net"}]},"Mode":{"Replicated":{"Replicas":2}},"UpdateConfig":{"Parallelism":1,"FailureAction":"pause","Order":"start-first"}}`)
-		f := &rollingSwarm{diagFake: newDiagFake(), fail: []uint64{1}}
-		if _, err := f.CreateService(t.Context(), adopted, nil); err != nil {
-			t.Fatal(err)
-		}
-		c, _ := diagControllerWithStore(f.diagFake, s)
-		c.Engine, c.Hosts = f, hostOf(f)
-		op, _, err := s.Admit(t.Context(), state.Admission{RequestID: "scale", ActorID: "admin", Kind: "scale", App: "web", PublicRequest: json.RawMessage(`{}`)})
-		if err != nil {
-			t.Fatal(err)
-		}
-		three := 3
-		out := c.runOperation(t.Context(), op, Actor{Admin: true}, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "web", Replicas: &three}})
-		if out.State != "succeeded" {
-			t.Errorf("first scale = %s: %s", out.State, out.Public.Category().Text())
-		}
-		if got, want := f.running(), map[uint64]string{1: op.ID, 2: op.ID, 3: op.ID}; !maps.Equal(got, want) {
-			t.Errorf("generation of each slot = %v, want %v", got, want)
-		}
-	})
 }
 
 func withReplicasAndStarts(replicas, attempts int) func(*manifest.App) {

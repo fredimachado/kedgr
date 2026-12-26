@@ -497,6 +497,7 @@ func TestPredecessorObservationRejectsMixedTasks(t *testing.T) {
 		{"malformed image", reason.PriorImageIdentityUnavailable, reason.DeployPriorImage, "deploy failed before the rollout: previous image identity", false},
 		{"unpinned image", reason.PriorImageNotPinned, reason.DeployPriorPin, "deploy failed before the rollout: previous image pin", false},
 		{"paused", reason.PriorServiceHealthUnverified, reason.DeployPriorHealth, "deploy failed before the rollout: previous service health", true},
+		{"rollback paused", reason.PriorServiceHealthUnverified, reason.DeployPriorHealth, "deploy failed before the rollout: previous service health", true},
 		{"inspection failure", reason.PriorServiceHealthUnverified, reason.DeployPriorHealth, "deploy failed before the rollout: previous service health", false},
 		{"credentials", reason.PriorImageCredentialUnavailable, reason.DeployPriorCredentials, "deploy failed before the rollout: previous image credentials", true},
 	} {
@@ -536,6 +537,9 @@ func TestPredecessorObservationRejectsMixedTasks(t *testing.T) {
 				}
 				if tc.name == "paused" {
 					f.updateStatus = engine.UpdateStatus{State: "paused"}
+				}
+				if tc.name == "rollback paused" {
+					f.updateStatus = engine.UpdateStatus{State: "rollback_paused"}
 				}
 				c := &Controller{Store: s, Engine: f, Hosts: hostOf(f), Environment: "test"}
 				d := &deployRun{opID: op.ID, prepared: preparedPlan{Request: Request{DeployRequest: api.DeployRequest{App: "web", Manifest: m}}, Image: "example/web@" + digestOfLetter("b"), NetworkID: "net"}}

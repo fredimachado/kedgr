@@ -449,7 +449,6 @@ func TestRestartRequiresOneCompletePoll(t *testing.T) {
 }
 
 func TestRuntimeConvergesAgainstTheWrittenSpec(t *testing.T) {
-	one := 1
 	two := 2
 
 	type specCase struct {
@@ -493,19 +492,19 @@ func TestRuntimeConvergesAgainstTheWrittenSpec(t *testing.T) {
 			wantCat: reason.ServiceHealthRecovery,
 		},
 		{
-			name:        "template-scale/spec changed after write",
+			name:        "scale/spec changed after write",
 			kind:        "scale",
 			replicas:    &two,
-			initialSpec: func(string) json.RawMessage { return unlabelledReplicatedSpec("demo-test-web", 1) },
-			afterMutate: func(f *runtimeConvergeFake, opID, _ string) {
+			initialSpec: func(prevID string) json.RawMessage { return labelledReplicatedSpec("demo-test-web", prevID, 1) },
+			afterMutate: func(f *runtimeConvergeFake, _, prevID string) {
 				f.tasks = []engine.ServiceTask{
-					convergeTask("t-1", "svc-1", opID, "running", "running", 1, "n1"),
-					convergeTask("t-2", "svc-1", opID, "running", "running", 2, "n1"),
+					convergeTask("t-1", "svc-1", prevID, "running", "running", 1, "n1"),
+					convergeTask("t-2", "svc-1", prevID, "running", "running", 2, "n1"),
 				}
 				f.health["c-t-1"] = "healthy"
 				f.health["c-t-2"] = "healthy"
 				f.updateStatus = engine.UpdateStatus{State: "completed"}
-				f.spec = labelledReplicatedSpec("demo-test-web", opID, 1) // wrong replica count vs written 2
+				f.spec = labelledReplicatedSpec("demo-test-web", prevID, 1) // wrong replica count vs written 2
 			},
 			wantCat: reason.ServiceHealthRecovery,
 		},
@@ -568,15 +567,15 @@ func TestRuntimeConvergesAgainstTheWrittenSpec(t *testing.T) {
 			wantCat: reason.ServiceUpdateRecovery,
 		},
 		{
-			name:        "template-scale/native rollback_paused",
+			name:        "scale/native rollback_paused",
 			kind:        "scale",
 			replicas:    &two,
-			initialSpec: func(string) json.RawMessage { return unlabelledReplicatedSpec("demo-test-web", 1) },
-			afterMutate: func(f *runtimeConvergeFake, opID, _ string) {
+			initialSpec: func(prevID string) json.RawMessage { return labelledReplicatedSpec("demo-test-web", prevID, 1) },
+			afterMutate: func(f *runtimeConvergeFake, _, prevID string) {
 				f.updateStatus = engine.UpdateStatus{State: "rollback_paused"}
 				f.tasks = []engine.ServiceTask{
-					convergeTask("t-1", "svc-1", opID, "running", "running", 1, "n1"),
-					convergeTask("t-2", "svc-1", opID, "running", "running", 2, "n1"),
+					convergeTask("t-1", "svc-1", prevID, "running", "running", 1, "n1"),
+					convergeTask("t-2", "svc-1", prevID, "running", "running", 2, "n1"),
 				}
 				f.health["c-t-1"] = "healthy"
 				f.health["c-t-2"] = "healthy"
@@ -601,31 +600,6 @@ func TestRuntimeConvergesAgainstTheWrittenSpec(t *testing.T) {
 			},
 			wantCat: reason.ServiceUpdateRecovery,
 		},
-		{
-			name:        "template-scale-from-zero/rejects rollback_completed",
-			kind:        "scale",
-			replicas:    &one,
-			initialSpec: func(string) json.RawMessage { return unlabelledReplicatedSpec("demo-test-web", 0) },
-			afterMutate: func(f *runtimeConvergeFake, opID, _ string) {
-				f.updateStatus = engine.UpdateStatus{State: "rollback_completed"}
-				f.tasks = []engine.ServiceTask{convergeTask("t-1", "svc-1", opID, "running", "running", 1, "n1")}
-				f.health["c-t-1"] = "healthy"
-			},
-			wantCat: reason.ServiceUpdateRecovery,
-		},
-	}
-
-	// First scale after adoption changes the template even when its count stays one.
-	// Exercise the same observation failures through that replacement path.
-	for _, tc := range slices.Clone(cases) {
-		if tc.kind != "restart" || tc.everyServer {
-			continue
-		}
-		tc.name = strings.Replace(tc.name, "restart/", "template-scale-stamps-one/", 1)
-		tc.kind = "scale"
-		tc.replicas = &one
-		tc.initialSpec = func(string) json.RawMessage { return unlabelledReplicatedSpec("demo-test-web", 1) }
-		cases = append(cases, tc)
 	}
 
 	for _, tc := range cases {

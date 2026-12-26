@@ -100,9 +100,9 @@ func TestRuntimeSpecSetsTheFailureAction(t *testing.T) {
 		{"restart of an uptime role", "restart", all, nil, time.Minute, config("pause"), config("continue")},
 		{"stop-first restart of an uptime role", "restart", all, nil, time.Minute, stopFirst("pause", ""), stopFirst("continue", "")},
 		{"restart without an update config", "restart", all, nil, 0, "", ""},
-		{"scale that labels the tasks", "scale", partly, &three, 0, config("pause"), config("continue")},
-		{"scale that labels the tasks, stop-first", "scale", partly, &three, 0, stopFirst("pause", ""), stopFirst("continue", "")},
-		{"scale that labels the tasks, without an update config", "scale", partly, &three, 0, "", ""},
+		{"scale of partly labelled tasks", "scale", partly, &three, 0, config("pause"), config("pause")},
+		{"scale of partly labelled tasks, stop-first", "scale", partly, &three, 0, stopFirst("pause", ""), stopFirst("pause", "")},
+		{"scale of partly labelled tasks, without an update config", "scale", partly, &three, 0, "", ""},
 		{"scale of labelled tasks", "scale", all, &three, 0, config("pause"), config("pause")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -199,65 +199,43 @@ func TestScaleLeavesALabelledTaskTemplateAlone(t *testing.T) {
 	}
 }
 
-func TestScaleStampsATemplateThatLacksKedgrLabels(t *testing.T) {
+func TestScalePreservesEveryTaskTemplate(t *testing.T) {
+	const own = `"kedgr.project":"shop","kedgr.environment":"stage","kedgr.app":"app","kedgr.role":"web"`
 	b := state.Binding{App: "app", Role: "web", Name: "app-web", ServiceID: "id"}
-	wantLabels := map[string]string{
-		"kedgr.project":     "shop",
-		"kedgr.environment": "stage",
-		"kedgr.app":         "app",
-		"kedgr.role":        "web",
-		"kedgr.operation":   "op",
-	}
 	three := 3
-	for _, tc := range []struct {
-		name      string
-		container string
-	}{
-		{"no Labels key", `{"Image":"img"}`},
-		{"empty Labels", `{"Image":"img","Labels":{}}`},
-		{"only kedgr.operation", `{"Image":"img","Labels":{"kedgr.operation":"prior"}}`},
-		{"four ownership labels without kedgr.operation", `{"Image":"img","Labels":{"kedgr.project":"shop","kedgr.environment":"stage","kedgr.app":"app","kedgr.role":"web"}}`},
-		{"only project and environment", `{"Image":"img","Labels":{"kedgr.project":"shop","kedgr.environment":"stage"}}`},
+	decode := func(t *testing.T, raw json.RawMessage) map[string]any {
+		t.Helper()
+		var v map[string]any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	for _, tc := range []struct{ name, labels string }{
+		{"no labels", ``},
+		{"null labels", `,"Labels":null`},
+		{"empty labels", `,"Labels":{}`},
+		{"labels of its own", `,"Labels":{"team":"shop"}`},
+		{"only kedgr.operation", `,"Labels":{"kedgr.operation":"prior"}`},
+		{"ownership without kedgr.operation", `,"Labels":{` + own + `}`},
+		{"only project and environment", `,"Labels":{"kedgr.project":"shop","kedgr.environment":"stage"}`},
+		{"every label", `,"Labels":{` + own + `,"kedgr.operation":"prior"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			in := json.RawMessage(`{"Name":"app-web","TaskTemplate":{"ContainerSpec":` + tc.container + `},"Mode":{"Replicated":{"Replicas":1}}}`)
-			out, n, err := runtimeSpec(in, b, "shop", "stage", "op", "scale", &three, 0)
+			spec := func(serviceLabels, replicas string) json.RawMessage {
+				return json.RawMessage(`{"Name":"app-web","Labels":{"custom":"keep"` + serviceLabels + `},` +
+					`"TaskTemplate":{"ForceUpdate":18446744073709551615,"ContainerSpec":{"Image":"img","Env":[],"Healthcheck":{"Test":["CMD","true"]}` + tc.labels + `},"Placement":{"Constraints":["node.role==manager"]}},` +
+					`"Mode":{"Replicated":{"Replicas":` + replicas + `}},"UpdateConfig":{"FailureAction":"pause","Order":"stop-first"},"RollbackConfig":{"Parallelism":0}}`)
+			}
+			out, n, err := runtimeSpec(spec("", "1"), b, "shop", "stage", "op", "scale", &three, 0)
 			if err != nil || n != 3 {
 				t.Fatalf("scale: n=%d err=%v", n, err)
 			}
-			if sameTaskTemplate(in, out) {
-				t.Fatalf("unlabelled template was not stamped: %s", out)
-			}
-			var spec struct {
-				Labels       map[string]string
-				TaskTemplate struct {
-					ContainerSpec struct{ Labels map[string]string }
-				}
-			}
-			if err := json.Unmarshal(out, &spec); err != nil {
-				t.Fatal(err)
-			}
-			for k, want := range wantLabels {
-				if spec.TaskTemplate.ContainerSpec.Labels[k] != want {
-					t.Errorf("container label %s = %q, want %q", k, spec.TaskTemplate.ContainerSpec.Labels[k], want)
-				}
-				if spec.Labels[k] != want {
-					t.Errorf("service label %s = %q, want %q", k, spec.Labels[k], want)
-				}
-			}
-		})
-	}
-	for _, tc := range []struct {
-		name      string
-		container string
-	}{
-		{"foreign project alone", `{"Image":"img","Labels":{"kedgr.project":"other"}}`},
-		{"foreign project with other labels", `{"Image":"img","Labels":{"kedgr.project":"other","kedgr.environment":"stage","kedgr.app":"app","kedgr.role":"web","kedgr.operation":"prior"}}`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			in := json.RawMessage(`{"Name":"app-web","TaskTemplate":{"ContainerSpec":` + tc.container + `},"Mode":{"Replicated":{"Replicas":1}}}`)
-			if _, _, err := runtimeSpec(in, b, "shop", "stage", "op", "scale", &three, 0); err == nil || err.Error() != "service ownership mismatch" {
-				t.Fatalf("err = %v, want service ownership mismatch", err)
+			// Not sameSpec, which takes an absent label map for an empty one.
+			if want := decode(t, spec(","+own+`,"kedgr.operation":"op"`, "3")); !reflect.DeepEqual(decode(t, out), want) {
+				t.Fatalf("scale wrote %s, want only the count and the service's labels changed: %v", out, want)
 			}
 		})
 	}
@@ -372,7 +350,7 @@ func runtimeSwarmFixtureWithStore(t *testing.T, s *state.Store) (*Controller, *r
 	if err = s.Finish(ctx, first.ID, state.Outcome{State: "succeeded", Release: &state.Release{App: "app", Manifest: []byte(runtimeTestManifest), Bindings: []state.Binding{{App: "app", Role: "web", Name: "app-web", ServiceID: "id"}}}}); err != nil {
 		t.Fatal(err)
 	}
-	f := &runtimeEngine{store: s, version: 9, spec: json.RawMessage(`{"Name":"app-web","TaskTemplate":{"ContainerSpec":{"Image":"example/app:tag"}},"Mode":{"Replicated":{"Replicas":1}}}`)}
+	f := &runtimeEngine{store: s, version: 9, spec: json.RawMessage(`{"Name":"app-web","TaskTemplate":{"ContainerSpec":{"Image":"example/app:tag","Labels":{"kedgr.operation":"previous"}}},"Mode":{"Replicated":{"Replicas":1}}}`)}
 	return &Controller{Store: s, Engine: f, Hosts: hostOf(f), Environment: "test"}, f
 }
 
@@ -489,7 +467,12 @@ func TestRuntimeRequiresRecoveryWhenSwarmDoesNotComplete(t *testing.T) {
 		{Kind: "restart", App: "app"},
 		{Kind: "scale", App: "app", Replicas: &two},
 	} {
-		for _, status := range []string{"paused", "rollback_completed", "updating"} {
+		statuses := []string{"paused", "rollback_completed", "updating"}
+		if req.Kind == "scale" {
+			// A scale replaces no task, so it waits for the count and not for a native update.
+			statuses = statuses[:1]
+		}
+		for _, status := range statuses {
 			t.Run(req.Kind+"/"+status, func(t *testing.T) {
 				c, f := runtimeSwarmFixtureWithStore(t, openDurableStore(t))
 				op := admitSwarmRuntime(t, f, req.Kind)
@@ -519,7 +502,7 @@ func TestRuntimeAcceptsAnUpdateAppliedBeforeItsConflict(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		req  api.DeployRequest
-		// labels are the running task's: a scale changes only the count of a service whose tasks Kedgr labelled.
+		// labels are the running task's.
 		labels    string
 		countOnly bool
 	}{
@@ -896,7 +879,7 @@ func TestScaleToZeroStopsTheRole(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &runtimeEngine{store: s, op: op.ID, spec: json.RawMessage(`{"Name":"app-web","TaskTemplate":{"ContainerSpec":{"Image":"example/app:tag"}},"Mode":{"Replicated":{"Replicas":1}}}`)}
+	f := &runtimeEngine{store: s, op: op.ID, spec: json.RawMessage(`{"Name":"app-web","TaskTemplate":{"ContainerSpec":{"Image":"example/app:tag","Labels":{"kedgr.operation":"previous"}}},"Mode":{"Replicated":{"Replicas":1}}}`)}
 	c := Controller{Store: s, Engine: f, Hosts: hostOf(f), Environment: "stage"}
 	zero := 0
 	out := c.runOperation(ctx, op, Actor{}, Request{DeployRequest: api.DeployRequest{Kind: "scale", App: "app", Replicas: &zero}})
