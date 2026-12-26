@@ -622,7 +622,7 @@ func resumeCloudflareDisconnect(ctx context.Context, target cloudflareTarget, f 
 				retireAttempt = &cp
 			}
 		default:
-			return refuseUnfinishedCloudflareAttempt(plan, target, a, cloudflareOutcome{Installed: freshStatus.Current != nil, RetirementPending: freshStatus.Previous != nil})
+			return refuseUnfinishedCloudflareAttempt(plan, target, a, cloudflareOutcome{Installed: freshStatus.Current != nil})
 		}
 	}
 

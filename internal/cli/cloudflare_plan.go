@@ -139,7 +139,7 @@ func planCloudflareConnection(ctx context.Context, target cloudflareTarget, f cl
 	if target.loaded == nil || target.loaded.Manifest.Ingress == nil || target.loaded.Manifest.Ingress.Cloudflare == nil {
 		return cloudflarePlan{}, errors.New("manifest does not configure ingress.cloudflare")
 	}
-	if err := checkCloudflareTargetConsistency(target.loaded, target.status, f.accountID); err != nil {
+	if err := checkCloudflareTargetConsistency(target.loaded, target.status, f.accountID, cloudflareSelectors(target)); err != nil {
 		return cloudflarePlan{}, err
 	}
 

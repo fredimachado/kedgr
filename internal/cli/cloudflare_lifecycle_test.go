@@ -1214,38 +1214,63 @@ func TestCloudflareStatusClassifiesAllAgentCheckStates(t *testing.T) {
 		})
 	}
 
-	t.Run("missing manual secret on applied ingress recommends kedgr secret set", func(t *testing.T) {
-		agent := newFakeConnectAgent(t, "shop", "prod")
-		agent.credential = api.CloudflareCredentialStatus{
-			Project:          "shop",
-			Environment:      "prod",
-			Mode:             "missing",
-			SecretName:       "CF_TOKEN",
-			AppliedAccountID: accountID,
-			Dependencies:     []string{"ingress"},
+	for _, explicitConfig := range []bool{true, false} {
+		name := "missing manual secret on applied ingress, KEDGR_CONFIG"
+		if explicitConfig {
+			name = "missing manual secret on applied ingress, --config"
 		}
-		t.Setenv("KEDGR_ENV", "")
-		cfg := writeCLIConfigEntries(t, map[string]map[string]string{
-			"shop": {"prod": agent.server.URL},
-		})
-		t.Setenv("KEDGR_CONFIG", cfg)
-		_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
-		t.Chdir(t.TempDir())
+		t.Run(name, func(t *testing.T) {
+			agent := newFakeConnectAgent(t, "shop", "prod")
+			agent.credential = api.CloudflareCredentialStatus{
+				Project:          "shop",
+				Environment:      "prod",
+				Mode:             "missing",
+				SecretName:       "CF_TOKEN",
+				AppliedAccountID: accountID,
+				Dependencies:     []string{"ingress"},
+			}
+			t.Setenv("KEDGR_ENV", "")
+			cfg := writeCLIConfigEntries(t, map[string]map[string]string{
+				"shop": {"prod": agent.server.URL},
+			})
+			t.Setenv("KEDGR_CONFIG", cfg)
+			_, _ = setupCloudflareOAuthFixture(t, nil, nil, nil)
+			t.Chdir(t.TempDir())
 
-		target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{
-			selection: selectionInput{contexts: []string{"shop/prod"}, config: cfg},
+			selection := selectionInput{contexts: []string{"shop/prod"}}
+			config := ""
+			if explicitConfig {
+				selection.config = cfg
+				config = ` --config "` + cfg + `"`
+			}
+			target, err := resolveCloudflareTarget(context.Background(), "cloudflare status", cloudflareFlags{selection: selection})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := cloudflareEnvironmentStatus(context.Background(), target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			set := "kedgr secret set CF_TOKEN --project shop -e prod" + config
+			want := "restore missing manual secret on agent: " + set + " (or connect with kedgr cloudflare connect --context shop/prod" + config + ")"
+			if res.Management != "credential_missing_on_agent" || !slices.Equal(res.Recovery, []string{want}) {
+				t.Fatalf("management=%q recovery=%q, want %q", res.Management, res.Recovery, want)
+			}
+
+			// secret set reads every flag of the printed command.
+			words := strings.Fields(strings.Replace(strings.TrimPrefix(res.Recovery[0], "restore missing manual secret on agent: kedgr secret "), `"`+cfg+`"`, "CONFIG_PATH", 1))
+			if end := slices.Index(words, "(or"); end >= 0 {
+				words = words[:end]
+			}
+			parsed, err := parseDeploymentArgs("secret", words)
+			if err != nil {
+				t.Fatalf("secret %q: %v", words, err)
+			}
+			if flag, key := refusedFlag("secret", parsed); flag != "" || key != "secret set" {
+				t.Fatalf("secret %q: %q is not a flag of %q", words, flag, key)
+			}
 		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		res, err := cloudflareEnvironmentStatus(context.Background(), target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if res.Management != "credential_missing_on_agent" || !strings.Contains(strings.Join(res.Recovery, " "), "kedgr secret set CF_TOKEN") {
-			t.Fatalf("missing manual secret on applied ingress: management=%q recovery=%v", res.Management, res.Recovery)
-		}
-	})
+	}
 }
 
 func TestCloudflareStatusPendingApprovalGuidanceByAction(t *testing.T) {

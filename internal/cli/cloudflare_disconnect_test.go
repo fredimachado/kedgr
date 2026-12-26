@@ -914,11 +914,14 @@ func TestCloudflareDisconnectNamesTheCommandThatSettlesTheAttempt(t *testing.T) 
 		name, action, phase, command string
 		// ownResume marks an attempt that disconnect --resume settles itself.
 		ownResume, runCommand bool
+		// previousPending leaves the previous credential on the agent, which only --resume reaches.
+		previousPending bool
 	}{
 		{name: "approved retirement of a rotation", action: "rotate", phase: cloudflareAttemptPhaseRetireHeld, command: "rotate", runCommand: true},
 		{name: "approved retirement of a connect replacement", action: "replace", phase: cloudflareAttemptPhaseRetireHeld, command: "connect", runCommand: true},
 		{name: "uncertain connect creation", action: "create", phase: cloudflareAttemptPhaseUncertain, command: "connect"},
 		{name: "uncertain rotation creation", action: "rotate", phase: cloudflareAttemptPhaseUncertain, command: "rotate"},
+		{name: "installed rotation awaiting retirement", action: "rotate", phase: cloudflareAttemptPhaseInstalled, command: "rotate", previousPending: true},
 		{name: "unfinished disconnect", action: "disconnect", phase: cloudflareAttemptPhaseDetaching, command: "disconnect", ownResume: true},
 	}
 	for _, tc := range cases {
@@ -933,6 +936,11 @@ func TestCloudflareDisconnectNamesTheCommandThatSettlesTheAttempt(t *testing.T) 
 				agent.credential.Dependencies = nil
 				agent.credential.RequiredZoneIDs = nil
 				agent.credential.Revision = 3
+				if tc.previousPending {
+					previous := *agent.credential.Current
+					previous.ID, previous.Name = goneTokenID, goneTokenID
+					agent.credential.Previous = &previous
+				}
 				_, dir, attempt, _ := reconcileAttemptFixture(t, agent, cfg, accountID, zoneID)
 				attempt.Action = tc.action
 				attempt.Phase = tc.phase
@@ -963,7 +971,10 @@ func TestCloudflareDisconnectNamesTheCommandThatSettlesTheAttempt(t *testing.T) 
 				recovery := "run " + command + " to reconcile the unfinished operation"
 				refusal := "an unfinished Cloudflare credential attempt exists for this environment; run " + command + " first\n"
 
-				invocations := [][]string{with("--confirm", "shop/prod")}
+				var invocations [][]string
+				if !tc.previousPending {
+					invocations = append(invocations, with("--confirm", "shop/prod"))
+				}
 				if !tc.ownResume {
 					invocations = append(invocations, with("--resume"))
 				}
@@ -978,6 +989,10 @@ func TestCloudflareDisconnectNamesTheCommandThatSettlesTheAttempt(t *testing.T) 
 					if code != 1 || doc.OutcomeState != "unfinished_attempt" || doc.RecoveryGuidance != recovery || errs.String() != refusal {
 						t.Fatalf("%v: exit=%d state=%q recovery=%q err=%q, want 1, unfinished_attempt, %q, %q",
 							args, code, doc.OutcomeState, doc.RecoveryGuidance, errs.String(), recovery, refusal)
+					}
+
+					if !doc.CredentialInstalled || doc.RetirementPending {
+						t.Fatalf("%v: credential_installed=%v retirement_pending=%v, want true and false", args, doc.CredentialInstalled, doc.RetirementPending)
 					}
 
 					out.Reset()

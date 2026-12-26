@@ -112,10 +112,9 @@ func replaceCloudflareWithManual(ctx context.Context, target cloudflareTarget, f
 	plan := baseRotatePlan(target)
 	plan.Action = cloudflareManualAction
 	ref := target.agent.Project + "/" + target.agent.Env
-	config := givenConfig(target.selection.location)
 	selected := cloudflareSelectors(target)
 	retire := cloudflareManualRetireCommand(target)
-	ordinary := " --project " + target.agent.Project + " -e " + target.agent.Env + config
+	ordinary := cloudflareProjectSelectors(target)
 	installed := cloudflareOutcome{Installed: true}
 	if f.confirm != "" && f.confirm != ref {
 		return plan, fail("refused", "", cloudflareOutcome{Installed: target.status.Current != nil}), fmt.Errorf("--confirm does not match selected target %s", ref)

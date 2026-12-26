@@ -112,7 +112,7 @@ func cloudflareEnvironmentStatus(ctx context.Context, target cloudflareTarget) (
 	case "manual":
 		populateManualEnvironmentStatus(ctx, agentHTTP, target.agent, &res, st, selectors, pendingApproval)
 	default:
-		populateMissingEnvironmentStatus(&res, st, selectors, pendingApproval, attempts)
+		populateMissingEnvironmentStatus(&res, st, selectors, cloudflareProjectSelectors(target), pendingApproval, attempts)
 	}
 
 	return res, nil
@@ -657,7 +657,7 @@ func populateManualEnvironmentStatus(ctx context.Context, agentHTTP *http.Client
 	}
 }
 
-func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, selectors string, pending pendingCloudflareApproval, attempts []cloudflareAttempt) {
+func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.CloudflareCredentialStatus, selectors, projectSelectors string, pending pendingCloudflareApproval, attempts []cloudflareAttempt) {
 	res.Authentication = "none"
 	res.AccountID = st.AppliedAccountID
 	switch {
@@ -677,7 +677,7 @@ func populateMissingEnvironmentStatus(res *cloudflareEnvironmentResult, st api.C
 		res.Recovery = append(res.Recovery, "kedgr cloudflare "+cmd+selectors+" --resume")
 	case st.SecretName != "" && slices.Contains(st.Dependencies, "ingress"):
 		res.Management = "credential_missing_on_agent"
-		res.Recovery = append(res.Recovery, fmt.Sprintf("restore missing manual secret on agent: kedgr secret set %s%s (or connect with kedgr cloudflare connect%s)", st.SecretName, selectors, selectors))
+		res.Recovery = append(res.Recovery, fmt.Sprintf("restore missing manual secret on agent: kedgr secret set %s%s (or connect with kedgr cloudflare connect%s)", st.SecretName, projectSelectors, selectors))
 	default:
 		res.Management = "missing"
 		res.Recovery = append(res.Recovery, "kedgr cloudflare connect"+selectors)

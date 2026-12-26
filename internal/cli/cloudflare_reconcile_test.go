@@ -2677,6 +2677,8 @@ func TestCloudflarePrintedNextStepsSelectTheTarget(t *testing.T) {
 			[]string{"retry kedgr cloudflare disconnect{sel} --resume when the agent approval inventory"}},
 		{"rotate, retirement pending", "rotate", nil, func(_ *testing.T, f *fixture) { managed(f, true) },
 			[]string{"run kedgr cloudflare rotate{sel} --resume (or --mark-retired tok-old", "run kedgr cloudflare rotate{sel} --resume\n"}},
+		{"rotate, detached", "rotate", nil, func(_ *testing.T, f *fixture) { pending(f) },
+			[]string{"Recovery: run kedgr cloudflare disconnect{sel} --resume (or --mark-retired tok-old", "retirement is pending; run kedgr cloudflare disconnect{sel} --resume\n"}},
 		{"rotate, no credential", "rotate", nil, func(*testing.T, *fixture) {},
 			[]string{"Recovery: kedgr cloudflare connect{sel}\n", "run kedgr cloudflare connect{sel}\n"}},
 		{"rotate, unused candidate", "rotate", nil,

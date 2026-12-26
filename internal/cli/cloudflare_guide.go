@@ -114,6 +114,11 @@ func cloudflareSelectors(target cloudflareTarget) string {
 	return " --context " + target.agent.Project + "/" + target.agent.Env + givenConfig(target.selection.location)
 }
 
+// cloudflareProjectSelectors is cloudflareSelectors for the commands that have no --context, such as kedgr secret set.
+func cloudflareProjectSelectors(target cloudflareTarget) string {
+	return " --project " + target.agent.Project + " -e " + target.agent.Env + givenConfig(target.selection.location)
+}
+
 // givenConfig is what a printed command needs to select the configuration the operator gave with --config. The operator
 // can paste the command into any shell, so a path that some shell would change is not printed.
 func givenConfig(location agentclient.ChoiceValue) string {
