@@ -213,6 +213,9 @@ func (s *ingressSync) accessMoved(ctx context.Context, r accessRecords) (string,
 // environment records stays: a policy is cleaned up only when no want, no retained application and no retained
 // protected intent names it. The inventory is read from the sync's account, the stored one in removals, and afresh in
 // every pass; a pass with no protected want, nothing to clean up and no revocation owed makes no Access request.
+//
+// The removal of one app publishes nothing, so it leaves the revocations owed to other applications recorded: Cloudflare
+// refusing one of them must not keep an app, or an environment being destroyed app by app, from being removed.
 func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removable func(state.IngressRoute) bool, replace bool) (accessWork, error) {
 	records, err := s.accessRecords(ctx)
 	if err != nil {
@@ -258,6 +261,9 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 		}
 	}
 	owed := records.revocations
+	if s.removesApp {
+		owed = nil
+	}
 	need = need || len(owed) > 0 || slices.ContainsFunc(records.policies, func(row state.AccessPolicy) bool { return row.AccountID == s.st.AccountID && !refs[row.Name] })
 	if !need {
 		return accessWork{Forget: forget}, nil
@@ -789,7 +795,8 @@ func (p *accessPlanner) attachments() {
 
 // revocations lists the applications whose users must log in again: every live application using a policy whose update
 // removes a member, and every existing application rebound to a policy without one of its old members. An application in
-// owed that none of those writes revokes is retried, unless the complete inventory no longer has it.
+// owed that none of those writes revokes is retried, unless the pass deletes it, which ends its tokens too, or the
+// complete inventory no longer has it.
 func (p *accessPlanner) revocations(owed []state.AccessRevocation) {
 	hostOf := func(a cloudflare.AccessAppUse) string {
 		for _, row := range p.appRows {
@@ -845,6 +852,11 @@ func (p *accessPlanner) revocations(owed []state.AccessRevocation) {
 		}
 		if unknown || removedAccessMembers(before, next.Desired.Include) {
 			add(app.Live.ID, app.Want.Hostname, "")
+		}
+	}
+	for _, app := range p.work.Apps {
+		if app.Action == accessDelete {
+			seen[app.Live.ID] = true
 		}
 	}
 	for _, r := range owed {
@@ -1530,6 +1542,10 @@ func (s *ingressSync) finishAccess(ctx context.Context, work accessWork) error {
 		if step.Action == accessDelete {
 			if err := s.cf.DeleteAccessApp(ctx, account, step.Live.ID); err != nil && !notFound(err) {
 				return s.accessWriteError(accessApps, err)
+			}
+			// Its tokens ended with it, so a revocation an earlier run still owed is settled.
+			if err := s.c.Store.CompleteAccessRevocation(ctx, s.opID, state.AccessRevocation{AccountID: account, AppID: step.Live.ID}); err != nil {
+				return errIngressState
 			}
 		}
 		if err := s.c.Store.DeleteAccessApplication(ctx, s.opID, step.Want.Hostname); err != nil {

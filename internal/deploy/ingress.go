@@ -122,6 +122,8 @@ type ingressSync struct {
 	access *manifest.CloudflareAccess
 	// rollback is set when the pass publishes a rollback, which never updates an existing Access policy.
 	rollback bool
+	// removesApp is set when the pass only removes one app, which publishes nothing.
+	removesApp bool
 }
 
 // mergeRoutes builds the tunnel's new rule list. A wanted hostname that has a rule keeps its place, so a run that changes

@@ -943,6 +943,16 @@ func problemConnectorUnchecked(role string) string {
 	return "role " + role + ": the health of some connector replicas could not be checked"
 }
 
+// problemRevocationsOwed is the problem status reports while n Access applications still owe a token revocation: someone
+// who lost access may still have a working session.
+func problemRevocationsOwed(n int) string {
+	what := "1 Access application has"
+	if n != 1 {
+		what = fmt.Sprintf("%d Access applications have", n)
+	}
+	return what + " sessions still to revoke after an access policy change; run ingress apply"
+}
+
 // IngressStatus reports the tunnel as Cloudflare sees it, the connector's replicas and every stored route. A Cloudflare
 // failure is reported in the result, not returned as an error.
 func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
@@ -959,6 +969,13 @@ func (c *Controller) IngressStatus(ctx context.Context) (IngressStatus, error) {
 	}
 	out.Configured = true
 	out.Tunnel = &TunnelStatus{Name: st.TunnelName, ID: st.TunnelID}
+	owed, err := c.Store.AccessRevocations(ctx)
+	if err != nil {
+		return IngressStatus{}, err
+	}
+	if len(owed) > 0 {
+		out.Problems = append(out.Problems, problemRevocationsOwed(len(owed)))
+	}
 	// Docker is asked before Cloudflare, so a slow Cloudflare cannot use up the deadline and hide that Docker is missing.
 	_, err = c.Store.Applied(ctx, manifest.ConnectorAppName)
 	switch {

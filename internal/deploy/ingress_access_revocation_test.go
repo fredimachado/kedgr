@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"kedgr/internal/api"
 	"kedgr/internal/cloudflare"
 	"kedgr/internal/manifest"
 	"kedgr/internal/state"
@@ -31,6 +32,16 @@ func owedIDs(t *testing.T, s *state.Store) []string {
 		out = append(out, r.AppID)
 	}
 	return out
+}
+
+// statusProblems is the problems ingress status reports.
+func statusProblems(t *testing.T, f *ingressFixture) []string {
+	t.Helper()
+	st, err := f.ctrl.IngressStatus(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st.Problems
 }
 
 // refuseRevocation makes Cloudflare refuse to revoke the tokens of application id.
@@ -78,6 +89,10 @@ func TestAccessOwedRevocationIsRetried(t *testing.T) {
 			f, apps := owedRevocation(t)
 			narrowed := threeApps(t, `"a@example.com"`)
 			f.restart()
+			const problem = "1 Access application has sessions still to revoke after an access policy change; run ingress apply"
+			if got := statusProblems(t, f); !slices.Contains(got, problem) {
+				t.Errorf("status problems %q, want %q", got, problem)
+			}
 			if op := applyAccess(f, "still-refused", narrowed, false); op.State != "failed" || op.Err != errAccessRevoke.Text() {
 				t.Errorf("a run Cloudflare still refuses %s: %s", op.State, op.Err)
 			}
@@ -86,6 +101,9 @@ func TestAccessOwedRevocationIsRetried(t *testing.T) {
 			run(f, "retry", narrowed)
 			if got, want := revocationsOf(writeLog(f, n)), []string{"revoke_tokens:" + apps[accessUnrelated].ID}; !slices.Equal(got, want) {
 				t.Errorf("retry revoked %q, want %q", got, want)
+			}
+			if got := statusProblems(t, f); slices.Contains(got, problem) {
+				t.Errorf("status problems after the retry %q", got)
 			}
 			n = writeCount(f)
 			run(f, "again", narrowed)
@@ -239,6 +257,67 @@ func TestAccessOwedRevocationEndsWithItsApplication(t *testing.T) {
 	if got := owedIDs(t, f.store); len(got) != 0 {
 		t.Errorf("still owed %q", got)
 	}
+}
+
+// TestAccessOwedRevocationDoesNotBlockRemoval checks that apps, managed ingress and the whole environment can be removed
+// while Cloudflare refuses every revocation: deleting an application settles what it owed, and removing one app leaves
+// what the others owe.
+func TestAccessOwedRevocationDoesNotBlockRemoval(t *testing.T) {
+	setup := func(t *testing.T) (*ingressFixture, map[string]cloudflare.AccessApp) {
+		f := newIngressFixture(t)
+		docker := &destroyDocker{volumeDocker: &volumeDocker{loggedEngine: f.docker, volumes: map[string]string{}}, bound: f.bound}
+		f.ctrl.Engine, f.ctrl.Hosts = docker, hostOf(docker)
+		f.applyIngress("ingress", ingressManifest(t, ""))
+		wide := sharedManifest(t, `"a@example.com","b@example.com"`, "")
+		f.deployed("api", "api", apiFirst, wide)
+		f.deployed("web", "web", apiFirst, wide)
+		f.cf.FailRequests("POST", "/accounts/"+ingressAccount+"/access/apps", http.StatusInternalServerError)
+		if op := applyAccess(f, "narrow", sharedManifest(t, `"a@example.com"`, ""), false); op.State != "failed" || op.Err != errAccessRevoke.Text() {
+			t.Fatalf("narrowing %s: %s", op.State, op.Err)
+		}
+		apps := liveApps(t, f)
+		if got := owedIDs(t, f.store); !slices.Equal(got, []string{apps[accessHost].ID, apps[accessSibling].ID}) {
+			t.Fatalf("owed %q, want both applications", got)
+		}
+		return f, apps
+	}
+	settled := func(t *testing.T, f *ingressFixture) {
+		t.Helper()
+		if got := owedIDs(t, f.store); len(got) != 0 {
+			t.Errorf("still owed %q", got)
+		}
+		if ids := liveAppIDs(t, f); len(ids) != 0 {
+			t.Errorf("applications left: %q", ids)
+		}
+	}
+	t.Run("one app, then managed ingress", func(t *testing.T) {
+		f, apps := setup(t)
+		f.cf.FailRequests("DELETE", "/accounts/"+ingressAccount+"/access/apps", http.StatusInternalServerError)
+		if op := f.removeApp("refused", "api"); op.State != "failed" || op.Err != errAccessUpdate.Text() {
+			t.Fatalf("removal with a refused deletion %s: %s", op.State, op.Err)
+		}
+		if got := owedIDs(t, f.store); len(got) != 2 {
+			t.Errorf("owed after a refused deletion %q, want both", got)
+		}
+		f.cf.FailRequests("DELETE", "/accounts/"+ingressAccount+"/access/apps", 0)
+		if op := f.removeApp("remove", "api"); op.State != "succeeded" {
+			t.Fatalf("removal %s: %s", op.State, op.Err)
+		}
+		if got := owedIDs(t, f.store); !slices.Equal(got, []string{apps[accessSibling].ID}) {
+			t.Errorf("owed after the removal %q, want web's", got)
+		}
+		if op := applyAccess(f, "remove-ingress", plainManifest(t), false); op.State != "succeeded" {
+			t.Fatalf("ingress removal %s: %s", op.State, op.Err)
+		}
+		settled(t, f)
+	})
+	t.Run("destroy", func(t *testing.T) {
+		f, _ := setup(t)
+		if op := f.run(Request{DeployRequest: api.DeployRequest{RequestID: "destroy", Kind: "destroy", Confirm: f.ctrl.id().String()}}); op.State != "succeeded" {
+			t.Fatalf("destroy %s: %s", op.State, op.Err)
+		}
+		settled(t, f)
+	})
 }
 
 // owe records exactly ids as the applications an earlier operation still owed a revocation.
