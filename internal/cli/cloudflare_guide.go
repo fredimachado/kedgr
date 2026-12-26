@@ -12,6 +12,7 @@ import (
 
 	"kedgr/internal/agentclient"
 	"kedgr/internal/cfoauth"
+	"kedgr/internal/cloudflare"
 	"kedgr/internal/manifest"
 )
 
@@ -117,6 +118,20 @@ func cloudflareSelectors(target cloudflareTarget) string {
 // cloudflareProjectSelectors is cloudflareSelectors for the commands that have no --context, such as kedgr secret set.
 func cloudflareProjectSelectors(target cloudflareTarget) string {
 	return " --project " + target.agent.Project + " -e " + target.agent.Env + givenConfig(target.selection.location)
+}
+
+// cloudflareRetireStep is the next step for a previous credential tokenID that awaits retirement by command, which is
+// rotate or disconnect. disconnect takes --mark-retired only with --resume, and rotate takes it either way.
+func cloudflareRetireStep(command string, target cloudflareTarget, tokenID string) string {
+	step := "run kedgr cloudflare " + command + cloudflareSelectors(target) + " --resume"
+	if !cloudflare.ValidResourceID(tokenID) {
+		return step
+	}
+	verb := "or"
+	if command == "disconnect" {
+		verb = "add"
+	}
+	return step + " (" + verb + " --mark-retired " + tokenID + " if already deleted)"
 }
 
 // givenConfig is what a printed command needs to select the configuration the operator gave with --config. The operator

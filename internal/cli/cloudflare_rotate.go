@@ -200,15 +200,14 @@ func rotateCloudflare(ctx context.Context, target cloudflareTarget, f cloudflare
 			prevID = st.Previous.ID
 		}
 		// Only disconnect --resume retires a detached credential.
-		settle := "kedgr cloudflare rotate"
+		command := "rotate"
 		if st.Mode == "pending" {
-			settle = "kedgr cloudflare disconnect"
+			command = "disconnect"
 		}
-		settle += cloudflareSelectors(target) + " --resume"
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "retirement_pending",
-				fmt.Sprintf("run %s (or --mark-retired %s if already deleted)", settle, prevID),
+				cloudflareRetireStep(command, target, prevID),
 				cloudflareOutcome{Installed: st.Current != nil, RetirementPending: true}),
-			fmt.Errorf("a previous Cloudflare credential retirement is pending; run %s", settle)
+			fmt.Errorf("a previous Cloudflare credential retirement is pending; run kedgr cloudflare %s%s --resume", command, cloudflareSelectors(target))
 	}
 	if st.Mode != "managed" || st.Current == nil {
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "rotate", "refused", "kedgr cloudflare connect"+cloudflareSelectors(target), cloudflareOutcome{}),

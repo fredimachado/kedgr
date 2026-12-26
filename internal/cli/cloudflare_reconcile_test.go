@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -2663,9 +2664,9 @@ func TestCloudflarePrintedNextStepsSelectTheTarget(t *testing.T) {
 		want          []string
 	}{
 		{"disconnect, detached", "disconnect", nil, func(_ *testing.T, f *fixture) { pending(f) },
-			[]string{"run kedgr cloudflare disconnect{sel} --resume (or --mark-retired tok-old", "run kedgr cloudflare disconnect{sel} --resume\n"}},
+			[]string{"run kedgr cloudflare disconnect{sel} --resume (add --mark-retired tok-old if already deleted)", "run kedgr cloudflare disconnect{sel} --resume\n"}},
 		{"disconnect, retirement pending", "disconnect", nil, func(_ *testing.T, f *fixture) { managed(f, true) },
-			[]string{"run kedgr cloudflare rotate{sel} --resume (or --mark-retired tok-old"}},
+			[]string{"run kedgr cloudflare rotate{sel} --resume (or --mark-retired tok-old if already deleted)"}},
 		{"disconnect, approvals unreadable", "disconnect", nil, func(_ *testing.T, f *fixture) { managed(f, false); f.agent.approvalsErr = true },
 			[]string{"retry kedgr cloudflare disconnect{sel} when the agent approval inventory"}},
 		{"disconnect resume, approvals unreadable", "disconnect", []string{"--resume"},
@@ -2676,9 +2677,9 @@ func TestCloudflarePrintedNextStepsSelectTheTarget(t *testing.T) {
 			},
 			[]string{"retry kedgr cloudflare disconnect{sel} --resume when the agent approval inventory"}},
 		{"rotate, retirement pending", "rotate", nil, func(_ *testing.T, f *fixture) { managed(f, true) },
-			[]string{"run kedgr cloudflare rotate{sel} --resume (or --mark-retired tok-old", "run kedgr cloudflare rotate{sel} --resume\n"}},
+			[]string{"run kedgr cloudflare rotate{sel} --resume (or --mark-retired tok-old if already deleted)", "run kedgr cloudflare rotate{sel} --resume\n"}},
 		{"rotate, detached", "rotate", nil, func(_ *testing.T, f *fixture) { pending(f) },
-			[]string{"Recovery: run kedgr cloudflare disconnect{sel} --resume (or --mark-retired tok-old", "retirement is pending; run kedgr cloudflare disconnect{sel} --resume\n"}},
+			[]string{"Recovery: run kedgr cloudflare disconnect{sel} --resume (add --mark-retired tok-old if already deleted)", "retirement is pending; run kedgr cloudflare disconnect{sel} --resume\n"}},
 		{"rotate, no credential", "rotate", nil, func(*testing.T, *fixture) {},
 			[]string{"Recovery: kedgr cloudflare connect{sel}\n", "run kedgr cloudflare connect{sel}\n"}},
 		{"rotate, unused candidate", "rotate", nil,
@@ -2746,6 +2747,8 @@ func TestCloudflarePrintedNextStepsSelectTheTarget(t *testing.T) {
 	commands := map[string]func([]string, io.Writer, io.Writer) int{
 		"connect": runCloudflareConnect, "rotate": runCloudflareRotate, "disconnect": runCloudflareDisconnect,
 	}
+	offered := regexp.MustCompile(`kedgr cloudflare (rotate|disconnect) [^
+]*?--resume \((or|add) --mark-retired (\S+) if already deleted\)`)
 	for _, tc := range cases {
 		for _, explicitConfig := range []bool{true, false} {
 			name := tc.name + ", KEDGR_CONFIG"
@@ -2775,6 +2778,17 @@ func TestCloudflarePrintedNextStepsSelectTheTarget(t *testing.T) {
 				var out, errs bytes.Buffer
 				commands[tc.command](args, &out, &errs)
 				printed := out.String() + errs.String()
+				// The alternative a message offers passes the flag rules of its command: "add" keeps --resume, "or" replaces it.
+				if m := offered.FindStringSubmatch(printed); m != nil {
+					retire := []string{"--context", "shop/prod", "--config", cfg, "--mark-retired", m[3]}
+					if m[2] == "add" {
+						retire = append(retire, "--resume")
+					}
+					var retired, refused bytes.Buffer
+					if code := commands[m[1]](retire, &retired, &refused); code == 2 {
+						t.Errorf("%q: %s %v is refused: %s", m[0], m[1], retire, refused.String())
+					}
+				}
 				for _, want := range tc.want {
 					if want = strings.ReplaceAll(want, "{sel}", selected); !strings.Contains(printed, want) {
 						t.Errorf("missing %q in:\n%s", want, printed)

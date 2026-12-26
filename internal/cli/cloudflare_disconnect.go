@@ -147,18 +147,16 @@ func disconnectCloudflare(ctx context.Context, target cloudflareTarget, f cloudf
 			Action: "disconnect",
 		}, nil
 	case "pending":
-		rec := "run kedgr cloudflare disconnect" + cloudflareSelectors(target) + " --resume"
-		if st.Previous != nil && cloudflare.ValidResourceID(st.Previous.ID) {
-			rec += " (or --mark-retired " + st.Previous.ID + " if already deleted)"
+		prevID := ""
+		if st.Previous != nil {
+			prevID = st.Previous.ID
 		}
+		rec := cloudflareRetireStep("disconnect", target, prevID)
 		return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "retirement_pending", rec, cloudflareOutcome{RetirementPending: true}),
 			fmt.Errorf("detached Cloudflare credential is still awaiting retirement; run kedgr cloudflare disconnect%s --resume", cloudflareSelectors(target))
 	case "managed":
 		if st.Previous != nil {
-			rec := "run kedgr cloudflare rotate" + cloudflareSelectors(target) + " --resume"
-			if cloudflare.ValidResourceID(st.Previous.ID) {
-				rec += " (or --mark-retired " + st.Previous.ID + " if already deleted)"
-			}
+			rec := cloudflareRetireStep("rotate", target, st.Previous.ID)
 			return plan, cloudflareFailureOutcome(cloudflareOutcome{}, "disconnect", "retirement_pending", rec, cloudflareOutcome{Installed: true, RetirementPending: true}),
 				errors.New("a previous Cloudflare credential retirement is pending; finish rotation retirement before disconnecting")
 		}
