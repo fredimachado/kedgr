@@ -68,6 +68,12 @@ func Open(sh Shared, f File) (*Host, error) {
 		trivyDir:     trivyDataDir(f.Cluster.StateDir),
 	}
 	ctx := context.Background()
+	hostname, err := sh.hostname()
+	if err != nil {
+		// OpenCluster refused an agent that needs the hostname as its name. A named one leaves kept volumes' records alone.
+		hostname = ""
+		logctx.From(ctx, sh.Log).WarnContext(ctx, "cannot read server hostname: volumes kept under it are not renamed")
+	}
 	seen := map[state.Claim]scope.ID{}
 	configs := f.Configs()
 	for _, c := range configs {
@@ -139,6 +145,10 @@ func Open(sh Shared, f File) (*Host, error) {
 		}
 		if r.exporter != nil {
 			r.exporter.Keep = r.keep
+		}
+		if err := r.deployment.RenameHostnameData(ctx, hostname); err != nil {
+			h.fail(ctx, r.Config, r.deployment.Store, StartupKeptVolumes, err)
+			continue
 		}
 		if r.Config.Network == "" {
 			continue

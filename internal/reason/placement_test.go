@@ -64,7 +64,7 @@ func TestPlacementReasonOperands(t *testing.T) {
 		id63 := strings.Repeat("a", 63)
 		id64 := strings.Repeat("a", 64)
 
-		if r := ServerNotJoined(id63, id63); r.Code() != PlacementServerNotJoined || r.Text() != "app "+id63+": server "+id63+" has not joined the cluster" {
+		if r := ServerNotJoined(id63, id63); r.Code() != PlacementServerNotJoined || r.Text() != "app "+id63+": server "+id63+" has not joined the cluster; set it up with kedgr setup" || r.Advice() != serverMissingLabelAdvice {
 			t.Fatalf("ServerNotJoined(63,63) = %+v", r)
 		}
 		if r := ServerNotJoined(id64, "a"); r != Fixed(PlacementCheckFailed) {

@@ -113,11 +113,13 @@ func checkServerName(name string) error {
 }
 
 // ServerName is the name of the agent's server: the file's server, or else the hostname.
-func (f File) ServerName() (string, error) {
+func (f File) ServerName() (string, error) { return f.serverName(os.Hostname) }
+
+func (f File) serverName(hostname func() (string, error)) (string, error) {
 	if f.Server != "" {
 		return f.Server, nil
 	}
-	return os.Hostname()
+	return hostname()
 }
 
 func LoadFile(path string) (File, error) {

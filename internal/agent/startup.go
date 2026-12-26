@@ -38,6 +38,7 @@ const (
 	StartupStateOpen
 	StartupStateOwner
 	StartupStateClaims
+	StartupKeptVolumes
 	StartupNetwork
 	StartupRecovery
 )
@@ -48,6 +49,7 @@ var startupFailureText = [...]string{
 	StartupStateOpen:       "cannot open state",
 	StartupStateOwner:      "state belongs to another environment",
 	StartupStateClaims:     "cannot read state claims",
+	StartupKeptVolumes:     "cannot rename the server of kept volumes",
 	StartupNetwork:         "cannot reserve configured network",
 	StartupRecovery:        "deployment recovery failed",
 }

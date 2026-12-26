@@ -1670,3 +1670,142 @@ func TestRemoveVolumeConfirmsAbsenceAfterDelete(t *testing.T) {
 		}
 	})
 }
+
+// renamedAgent is the cluster of one server whose agent goes by name. Its Docker daemon is the same under every name.
+type renamedAgent struct {
+	*retainedHosts
+	name string
+}
+
+func (h renamedAgent) Host(ctx context.Context, server string) (Host, error) {
+	if server != h.name {
+		return nil, &engine.UnknownServerError{Server: server}
+	}
+	return h.retainedHosts.Host(ctx, "a")
+}
+func (h renamedAgent) Servers(context.Context) ([]string, error)        { return []string{h.name}, nil }
+func (h renamedAgent) AgentServer() string                              { return h.name }
+func (h renamedAgent) ServerOf(context.Context, string) (string, error) { return h.name, nil }
+
+// restartAgentAs is an agent start under name: the node gets its label, and the volumes kept under hostname are renamed.
+func restartAgentAs(t *testing.T, c *Controller, e *placementEngine, hs *retainedHosts, name, hostname string) {
+	t.Helper()
+	e.nodes = []engine.Node{readyNode("n1", hostname, map[string]string{"kedgr.server": name})}
+	c.Hosts = renamedAgent{hs, name}
+	if err := c.RenameHostnameData(t.Context(), hostname); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wantRetained(t *testing.T, c *Controller, when string, want ...state.RetainedData) {
+	t.Helper()
+	got, err := c.Store.RetainedData(t.Context(), "")
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("%s: retained data = %+v, err=%v, want %+v", when, got, err, want)
+	}
+}
+
+// keepRetained records rows as the removal of app without --volumes does.
+func keepRetained(t *testing.T, c *Controller, app string, rows ...state.RetainedData) {
+	t.Helper()
+	op, _, err := c.Store.Admit(t.Context(), state.Admission{RequestID: "keep-" + app, ActorID: "admin", Kind: "remove", App: app, PublicRequest: []byte(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Store.ForgetAppRetaining(t.Context(), op.ID, app, rows, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Store.Finish(t.Context(), op.ID, state.Outcome{State: "succeeded"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An app removed with its volumes kept while the agent went by the hostname Desktop-1 deploys again, and its volumes can
+// be deleted, once the agent is named desktop-1 (#490).
+func TestKeptVolumesFollowTheAgentFromItsHostname(t *testing.T) {
+	image := func(t *testing.T) (*Controller, *placementEngine, *retainedHosts) {
+		c, e, hs := newRetainedCluster(t)
+		hs.volumes = map[string]map[string]string{"a": {"proj-test_data": "yes"}}
+		restartAgentAs(t, c, e, hs, "Desktop-1", "Desktop-1")
+		if st, opErr, planErr := deployPlaced(t, c, "dep-1", placedManifest(nil, false, "data:/data")); planErr != nil || st != "succeeded" {
+			t.Fatalf("first deploy: plan=%v state=%s err=%q", planErr, st, opErr)
+		}
+		if op := runRemoveReq(t, c, "rm-keep", "web", false); op.State != "succeeded" {
+			t.Fatalf("remove: state=%s err=%q", op.State, op.Err)
+		}
+		wantRetained(t, c, "after the removal", state.RetainedData{App: "web", Volume: "proj-test_data", Server: "Desktop-1", Kind: "image"})
+		restartAgentAs(t, c, e, hs, "desktop-1", "Desktop-1")
+		return c, e, hs
+	}
+	named := placedManifest(onServer("desktop-1"), false, "data:/data")
+	named.Servers = map[string]manifest.Server{"desktop-1": {SSH: "ops@desktop", Address: "10.0.0.1", Agent: true}}
+
+	for name, m := range map[string]manifest.Manifest{"pinned": named, "unpinned": placedManifest(nil, false, "data:/data")} {
+		t.Run("image app deploys again "+name, func(t *testing.T) {
+			c, _, hs := image(t)
+			if st, opErr, planErr := deployPlaced(t, c, "dep-2", m); planErr != nil || st != "succeeded" {
+				t.Fatalf("second deploy: plan=%v state=%s err=%q", planErr, st, opErr)
+			}
+			wantRetained(t, c, "after the deploy")
+			if hs.volumes["a"]["proj-test_data"] == "" {
+				t.Fatal("the kept volume is gone")
+			}
+		})
+	}
+	t.Run("image app's volumes are removed", func(t *testing.T) {
+		c, _, hs := image(t)
+		if op := runRemoveReq(t, c, "rm-vols", "web", true); op.State != "succeeded" {
+			t.Fatalf("remove --volumes: state=%s err=%q", op.State, op.Err)
+		}
+		wantRetained(t, c, "after remove --volumes")
+		if hs.volumes["a"]["proj-test_data"] != "" {
+			t.Fatal("remove --volumes left the volume")
+		}
+	})
+	t.Run("compose app", func(t *testing.T) {
+		c, e, hs := newRetainedCluster(t)
+		hs.projectVolumes = map[string]map[string][]string{"a": {"shop-test-db": {"shop-test-db_data"}}}
+		restartAgentAs(t, c, e, hs, "Desktop-1", "Desktop-1")
+		seedComposeRelease(t, c.Store, composeApp(true))
+		if op := runRemoveReq(t, c, "rm-keep", "db", false); op.State != "succeeded" {
+			t.Fatalf("remove: state=%s err=%q", op.State, op.Err)
+		}
+		wantRetained(t, c, "after the removal", state.RetainedData{App: "db", Volume: "shop-test-db_data", Server: "Desktop-1", Kind: "compose", Project: "shop-test-db"})
+		restartAgentAs(t, c, e, hs, "desktop-1", "Desktop-1")
+		if err := c.checkPlacement(t.Context(), composeApp(true), []string{"db"}, false); err != nil {
+			t.Fatalf("placement after the rename: %v", err)
+		}
+		if op := runRemoveReq(t, c, "rm-vols", "db", true); op.State != "succeeded" {
+			t.Fatalf("remove --volumes: state=%s err=%q", op.State, op.Err)
+		}
+		wantRetained(t, c, "after remove --volumes")
+	})
+}
+
+// Only the records under this machine's own hostname are renamed, and only when no manifest can name it: any other name
+// can be another machine that still holds the volume.
+func TestRenameHostnameDataLeavesOtherServers(t *testing.T) {
+	row := func(app, volume, server string) state.RetainedData {
+		return state.RetainedData{App: app, Volume: volume, Server: server, Kind: "image"}
+	}
+	for _, tc := range []struct {
+		name, agent, hostname string
+		before, after         []state.RetainedData
+	}{
+		{"the hostname's row", "desktop-1", "Desktop-1", []state.RetainedData{row("web", "v1", "Desktop-1")}, []state.RetainedData{row("web", "v1", "desktop-1")}},
+		{"a dotted hostname", "srv1", "srv1.example.com", []state.RetainedData{row("web", "v1", "srv1.example.com")}, []state.RetainedData{row("web", "v1", "srv1")}},
+		{"another machine's invalid hostname", "desktop-1", "Desktop-1", []state.RetainedData{row("web", "v1", "Laptop-2"), row("web", "v2", "DESKTOP-1")}, []state.RetainedData{row("web", "v1", "Laptop-2"), row("web", "v2", "DESKTOP-1")}},
+		{"a valid hostname", "edge", "desktop", []state.RetainedData{row("web", "v1", "desktop")}, []state.RetainedData{row("web", "v1", "desktop")}},
+		{"an agent without a name", "Desktop-1", "Desktop-1", []state.RetainedData{row("web", "v1", "Desktop-1")}, []state.RetainedData{row("web", "v1", "Desktop-1")}},
+		{"a row under both names", "desktop-1", "Desktop-1", []state.RetainedData{row("web", "v1", "Desktop-1"), row("web", "v1", "desktop-1"), row("web", "v2", "Desktop-1")}, []state.RetainedData{row("web", "v1", "desktop-1"), row("web", "v2", "desktop-1")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, e, hs := newRetainedCluster(t)
+			keepRetained(t, c, "web", tc.before...)
+			for _, start := range []string{"first start", "second start"} {
+				restartAgentAs(t, c, e, hs, tc.agent, tc.hostname)
+				wantRetained(t, c, start, tc.after...)
+			}
+		})
+	}
+}

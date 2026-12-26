@@ -440,6 +440,39 @@ func TestAgentServerGetsItsLabel(t *testing.T) {
 	}
 }
 
+// A server set up without a manifest server goes by its hostname, on the node's label too. Naming it in the manifest and
+// running setup again gives the label and agent.json the manifest's name (#490).
+func TestSetupNamesAServerThatWentByItsHostname(t *testing.T) {
+	dir := writeClusterManifest(t, `servers:
+  desktop-1:
+    ssh: ops@desktop
+    address: 172.31.250.10
+`)
+	docker := newFakeLabelDocker(t, "nodepg0000000000000000001", map[string]string{"kedgr.server": "Desktop-1"})
+	srv := installedServer(t, "ops@desktop")
+	srv.labelAnswer = runRealNodeLabel(t, docker)
+	withMultiSetupRunners(t, map[string]*setupServer{"ops@desktop": srv})
+
+	code, out, errout := runSetupCmd("-e", "p5", "--server", "desktop-1", "--manifest-dir", dir)
+	if code != 0 || errout != "" {
+		t.Fatalf("exit %d, stderr %q\nstdout:\n%s", code, errout, out)
+	}
+	docker.mu.Lock()
+	label := docker.labels["kedgr.server"]
+	docker.mu.Unlock()
+	var cfg agent.File
+	for i, sc := range srv.scripts {
+		if strings.Contains(sc, "cat > /etc/kedgr/agent.json.new") {
+			if err := json.Unmarshal(srv.stdins[i], &cfg); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if label != "desktop-1" || cfg.Server != "desktop-1" {
+		t.Fatalf("label %q and agent.json server %q, want desktop-1 for both\n%s", label, cfg.Server, out)
+	}
+}
+
 func TestLabelRefusesCrossEnvironmentServerName(t *testing.T) {
 	const overlay = `servers:
   api1:

@@ -491,7 +491,7 @@ func TestSchemaRevertChecksTheTargetPlacementFirst(t *testing.T) {
 		nodes          []engine.Node
 		want           string
 	}{
-		{"a server that has not joined", onB, revertManifest(), joined[:1], "app app: server b has not joined the cluster"},
+		{"a server that has not joined", onB, revertManifest(), joined[:1], "app app: server b has not joined the cluster; set it up with kedgr setup"},
 		// The revert commands run on b, so only the target's readiness needs the agent's drained server a.
 		{"readiness without a helper", ready, onB, drained, drainedText("a")},
 	} {
