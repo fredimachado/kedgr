@@ -2,9 +2,10 @@
 # 106-server-ops exercises kedgr server drain, activate and remove across a three-server Swarm cluster:
 # s1 runs the agent (kedgr.server=s1), s2 is api1 (kedgr.server=api1), and s3 is api2 (kedgr.server=api2, tier=api).
 # It first adopts a service that has no Kedgr label while it runs on api2, and verifies that adoption needs the service's
-# own health check there, that server list counts its task, that drain waits for its replacement on api1 and that its
-# first deploy labels it. It then deploys a replicated image role (web) on tier=api and a volume-bearing image role
-# (cache) pinned to api1, and verifies:
+# own health check there, that server list counts its task, that drain waits for its replacement on api1, that a scale
+# keeps that replacement's container though api1 does not show it to the agent, and that its first deploy labels it.
+# It then deploys a replicated image role (web) on tier=api and a volume-bearing image role (cache) pinned to api1, and
+# verifies:
 # - drain refused on api1 while cache holds pinned data there;
 # - drain on api2 moves web's tasks to api1 and prints the confirmed-health success text;
 # - activate restores api2 to active (and a second activate reports ok);
@@ -237,6 +238,43 @@ expect_code "a second drain waits for the adopted service" 0 "$code" "$out"
 expect_contains "the second drain confirms the adopted service" "$out" "drained api2; every moved task is ready elsewhere"
 adopted_healthy_on "$s2"; code=$?
 expect_code "the adopted service is healthy on api1 when the drain succeeds" 0 "$code"
+
+# A scale changes only the replica count. api1's kedgr node does not show the agent these unlabelled containers, so the
+# agent takes Swarm's word for the replica it adds there, ps does not know their health and logs leaves them out.
+adopted_containers() {
+  complete_listing inside "$s2" docker ps -q --no-trunc --filter health=healthy \
+    --filter "label=com.docker.swarm.service.name=$adopted_service"
+}
+adopted_ps() {
+  local rows
+  rows=$(cli ps --json </dev/null) || return 1
+  jq -c '[.[] | select(.app_key == "adopted") | .roles[] | {desired, running, servers: [.replicas[].server], health: [.replicas[].health]}]' <<<"$rows"
+}
+original=$(adopted_containers) || die "cannot list the adopted service's containers on api1"
+[[ $original =~ ^[0-9a-f]{64}$ ]] || die "want one healthy container of the adopted service on api1, got: $original"
+out=$(cli scale adopted --replicas 2 </dev/null 2>&1); code=$?
+printf '%s\n' "$out" >"$LOG/server-ops-adopted-scale.out"
+expect_code "scale the adopted app on api1" 0 "$code" "$out"
+containers=$(adopted_containers) || die "cannot list the adopted service's containers on api1 after the scale"
+expect_eq "two healthy containers run on api1 after the scale" 2 "$(wc -l <<<"$containers")"
+expect_contains "the scale keeps the running container on api1" "$containers" "$original"
+spec=$(complete_listing inside "$s1" docker service inspect --format '{{json .Spec}}' "$adopted_service") ||
+  die "cannot inspect the adopted service after the scale"
+expect_eq "the scale adds no Kedgr label to the containers" 0 \
+  "$(jq '.TaskTemplate.ContainerSpec.Labels // {} | keys | map(select(startswith("kedgr."))) | length' <<<"$spec")"
+tasks=$(server_tasks) || die "server list failed after the scale"
+expect_eq "server list counts both adopted tasks on api1" '{"agent":0,"api1":2,"api2":0}' "$tasks"
+rows=$(adopted_ps) || die "ps --json failed after the scale"
+expect_eq "ps lists both replicas on api1 without their health" \
+  '[{"desired":2,"running":2,"servers":["api1","api1"],"health":["unknown","unknown"]}]' "$rows"
+out=$(cli logs adopted --tail 20 </dev/null 2>&1); code=$?
+printf '%s\n' "$out" >"$LOG/server-ops-adopted-logs.out"
+expect_code "logs of the adopted app name no error for its replicas on api1" 0 "$code" "$out"
+expect_eq "logs leaves out the replicas on api1" "" "$out"
+out=$(cli wait adopted --timeout 30s </dev/null 2>&1); code=$?
+expect_code "wait finds both adopted replicas" 0 "$code" "$out"
+out=$(cli scale adopted --replicas 1 </dev/null 2>&1); code=$?
+expect_code "scale the adopted app back to one replica" 0 "$code" "$out"
 
 # The first deploy checks the prior version's health, whose task runs on api1 and has no label yet.
 out=$(cli deploy adopted --version "$WEB_V1_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
