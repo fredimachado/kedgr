@@ -10,6 +10,7 @@ import (
 	"kedgr/internal/api"
 	"kedgr/internal/engine"
 	"kedgr/internal/manifest"
+	"kedgr/internal/reason"
 	"kedgr/internal/scope"
 )
 
@@ -217,8 +218,8 @@ func TestPlacementCheckRefusesBeforeAnyChange(t *testing.T) {
 				hs.faults["b"] = tc.fault
 			}
 			state, opErr, planErr := deployPlaced(t, c, "refused", tc.m)
-			if planErr == nil || planErr.Error() != tc.refuse || !PublicMessage(tc.refuse) {
-				t.Errorf("plan: %v, want %q", planErr, tc.refuse)
+			if r, ok := reason.From(planErr); !ok || planErr.Error() != tc.refuse || r.PublicText() != tc.refuse {
+				t.Errorf("plan: %v, want the public refusal %q", planErr, tc.refuse)
 			}
 			if state != "failed" || opErr != tc.refuse {
 				t.Errorf("deploy %s %q, want failed %q", state, opErr, tc.refuse)

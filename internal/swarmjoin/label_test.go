@@ -3,6 +3,7 @@ package swarmjoin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"net"
 	"net/http"
@@ -167,6 +168,63 @@ func TestLabelNodeSetsPreservesAndRefusesCrossEnv(t *testing.T) {
 		t.Fatalf("dry run mutated node: updates=%d labels=%v", updates, labels)
 	}
 	mu.Unlock()
+}
+
+// An agent whose configuration names no server labels its node with the hostname. When no manifest can hold that name,
+// setup replaces it; a name another manifest may use stays, whatever it is (#490).
+func TestLabelNodeReplacesOnlyANameNoManifestCanHold(t *testing.T) {
+	const nodeID = "node000000000000000000001"
+	for _, tc := range []struct {
+		name, existing string
+		replaced       bool
+	}{
+		{"uppercase", "Desktop-1", true},
+		{"dotted", "srv1.example.com", true},
+		{"another valid name", "desktop-2", false},
+		{"a valid name of digits", "1", false},
+	} {
+		for _, dryRun := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, dry run %t", tc.name, dryRun), func(t *testing.T) {
+				updates := make(chan map[string]string, 1)
+				c := pipeDocker(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodGet && r.URL.Path == "/nodes/"+nodeID {
+						_ = json.NewEncoder(w).Encode(map[string]any{"ID": nodeID, "Version": map[string]any{"Index": 3},
+							"Spec": map[string]any{"Role": "manager", "Availability": "active", "Labels": map[string]string{"kedgr.server": tc.existing, "existing": "keep"}}})
+						return
+					}
+					var spec struct{ Labels map[string]string }
+					if r.Method != http.MethodPost || r.URL.Path != "/nodes/"+nodeID+"/update" || json.NewDecoder(r.Body).Decode(&spec) != nil {
+						http.Error(w, "unexpected request", http.StatusBadRequest)
+						return
+					}
+					updates <- spec.Labels
+				}))
+				res, err := c.LabelNode(t.Context(), LabelRequest{NodeID: nodeID, Server: "desktop-1", Address: "10.0.0.5", DryRun: dryRun})
+				var sent map[string]string
+				select {
+				case sent = <-updates:
+				default:
+				}
+				if !tc.replaced {
+					want := "server at 10.0.0.5 is named " + tc.existing + " in the cluster; use that name"
+					if err == nil || err.Error() != want || sent != nil {
+						t.Fatalf("label: %v, update %v; want the refusal %q and no update", err, sent, want)
+					}
+					return
+				}
+				if err != nil || !res.Changed || !slices.Equal(res.Labels, []string{"kedgr.server=desktop-1"}) {
+					t.Fatalf("label = %+v, %v; want kedgr.server=desktop-1 changed", res, err)
+				}
+				want := map[string]string{"kedgr.server": "desktop-1", "existing": "keep"}
+				if dryRun {
+					want = nil
+				}
+				if !maps.Equal(sent, want) {
+					t.Fatalf("update sent labels %v, want %v", sent, want)
+				}
+			})
+		}
+	}
 }
 
 func TestParseLabelRequestRejectsInvalidInput(t *testing.T) {

@@ -622,8 +622,8 @@ func TestComposeAdoptionChecksPlacementInPlanAndOperation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := waitOperation(t, c, op.ID); got.State != "failed" || got.Err != refuse || !PublicMessage(refuse) {
-		t.Fatalf("adoption %s: %q, want failed with %q", got.State, got.Err, refuse)
+	if got := waitOperation(t, c, op.ID); got.State != "failed" || got.Err != refuse || got.Public.Category().Code() != reason.PlacementServerNotJoined {
+		t.Fatalf("adoption %s: %q, code %q, want failed with %q", got.State, got.Err, got.Public.Category().Code(), refuse)
 	}
 	if runner.upRuns() != 0 {
 		t.Fatal("the refused adoption ran up")

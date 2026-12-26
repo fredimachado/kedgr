@@ -50,8 +50,6 @@ func TestLegacyReasonVocabularyIsFrozen(t *testing.T) {
 		"app web changed since its version was read: it runs sha256:0123456789ab now, not sha256:fedcba987654; deploy it again",
 		"app web role main: no ready, active server matches its placement",
 		"app web: server b has not joined the cluster",
-		"app web: server b has not joined the cluster; set it up with kedgr setup",
-		"app web: server c has no kedgr.server label; set it up with kedgr setup",
 		"app web keeps its data on server node1; moving it to node2 is not supported. Back up its volumes, remove the app with its volumes, then deploy it on node2 and restore",
 		"retained volume data remains on server node1 and could not be reached",
 		"volume data on node1 is in use; stop what uses it and run the removal again",
@@ -97,6 +95,8 @@ func TestLegacyReasonVocabularyIsFrozen(t *testing.T) {
 		"server bad host is unreachable",
 		"role web/worker has no health check; set health on the role or add a HEALTHCHECK to its image\nextra",
 		"adoption would change volume bad name; align the manifest first",
+		// Written only with a typed record, which never reaches this recogniser.
+		"app web: server b has not joined the cluster; set it up with kedgr setup",
 	}
 	for _, s := range negative {
 		if PublicMessage(s) {

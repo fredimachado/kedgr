@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
-	"strings"
 
 	"kedgr/internal/manifest"
 )
@@ -90,21 +89,10 @@ func FormatLabels(server string, labels map[string]string) []string {
 	return out
 }
 
-func safeLabelName(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if r >= 0x21 && r <= 0x7e {
-			b.WriteRune(r)
-		}
-	}
-	if b.Len() == 0 {
-		return "unknown"
-	}
-	return b.String()
-}
-
 // LabelNode ensures the target Swarm node carries kedgr.server=<Server> and every entry of Labels.
-// It never changes an existing kedgr.server label of another name, returning the cross-environment refusal instead.
+// It never changes an existing kedgr.server label that names another server, returning the cross-environment refusal
+// instead. A label that is not a valid server name is replaced: an agent without a server name wrote its hostname there,
+// and no manifest can use it.
 func (c *Client) LabelNode(ctx context.Context, req LabelRequest) (LabelResult, error) {
 	if err := req.Validate(); err != nil {
 		return LabelResult{}, err
@@ -149,8 +137,8 @@ func (c *Client) LabelNode(ctx context.Context, req LabelRequest) (LabelResult, 
 			existing[k] = sv
 		}
 	}
-	if other := existing[serverLabelKey]; other != "" && other != req.Server {
-		return LabelResult{}, fmt.Errorf("server at %s is named %s in the cluster; use that name", req.Address, safeLabelName(other))
+	if other := existing[serverLabelKey]; other != req.Server && manifest.ValidServerName(other) {
+		return LabelResult{}, fmt.Errorf("server at %s is named %s in the cluster; use that name", req.Address, other)
 	}
 	merged := maps.Clone(existing)
 	changed := false
