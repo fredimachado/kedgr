@@ -208,6 +208,19 @@ func TestAccessRevocationIsRecordedBeforeTheWrite(t *testing.T) {
 	}
 }
 
+// refuseInserts makes every later insert into table of the state in dir fail.
+func refuseInserts(t *testing.T, dir, table string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.ExecContext(t.Context(), `CREATE TRIGGER refuse_`+table+` BEFORE INSERT ON `+table+` BEGIN SELECT RAISE(ABORT,'private write failure'); END`)
+	if closeErr := db.Close(); err != nil || closeErr != nil {
+		t.Fatal(err, closeErr)
+	}
+}
+
 // TestAccessUnrecordedRevocationStopsTheNarrowing checks that a policy keeps its members when the revocations its
 // narrowing needs cannot be recorded.
 func TestAccessUnrecordedRevocationStopsTheNarrowing(t *testing.T) {
@@ -215,14 +228,7 @@ func TestAccessUnrecordedRevocationStopsTheNarrowing(t *testing.T) {
 	f := newIngressFixtureWithStore(t, openStoreAt(t, dir))
 	seedApps(t, f.store, "api", "other", "web")
 	f.applyIngress("apply", threeApps(t, `"a@example.com","b@example.com"`))
-	db, err := sql.Open("sqlite", filepath.Join(dir, "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = db.ExecContext(t.Context(), `CREATE TRIGGER refuse_revocation BEFORE INSERT ON ingress_access_revocations BEGIN SELECT RAISE(ABORT,'private write failure'); END`)
-	if closeErr := db.Close(); err != nil || closeErr != nil {
-		t.Fatal(err, closeErr)
-	}
+	refuseInserts(t, dir, "ingress_access_revocations")
 	n := writeCount(f)
 	if op := applyAccess(f, "narrow", threeApps(t, `"a@example.com"`), false); op.State != "failed" || op.Err != errIngressState.Text() {
 		t.Fatalf("narrowing %s: %s, want the state refusal", op.State, op.Err)

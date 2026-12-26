@@ -86,6 +86,11 @@ type accessWork struct {
 	// ones that are no longer in the account.
 	Retry []accessRevocation
 	Gone  []state.AccessRevocation
+	// Guards are the guards Kedgr remembers having put on this tunnel's rules, by hostname. PublicGuards are the public
+	// hostnames without an application step whose rule still has theirs, which the pass removes; plan sets them once it has
+	// read the rules.
+	Guards       map[string]state.AccessGuard
+	PublicGuards []string
 	// Forget are the intents of the hostnames the pass drops. They go last, so a cleanup cut short is found again.
 	Forget []state.AccessIntent
 }
@@ -114,13 +119,13 @@ func (w accessWork) app(hostname string) (accessAppStep, bool) {
 
 // guardWrite reports whether publishing want needs a write to the Access guard of its existing rule. A protected want
 // needs one unless the rule already requires exactly the audience of the application this work keeps for it; an
-// application it creates has no audience yet. A public want needs one only to remove a guard that requires the audience
-// of the application Kedgr recorded for the hostname. Any other guard on a public rule is left alone.
+// application it creates has no audience yet. A public want needs one only to remove a guard that is Kedgr's. Any other
+// guard on a public rule is left alone.
 func (w accessWork) guardWrite(want RouteWant, rule cloudflare.Rule) bool {
 	current, err := rule.AccessGuard()
 	step, ok := w.app(want.Hostname)
 	if want.Access == "" {
-		return ok && err == nil && (step.Action == accessDelete || step.Action == accessRelease) && w.ownGuard(current, step)
+		return err == nil && w.ownGuard(want.Hostname, current, step)
 	}
 	if err != nil || current == nil || !ok || step.Live == nil || step.Action == accessCreate {
 		return true
@@ -166,6 +171,7 @@ type accessRecords struct {
 	policies    []state.AccessPolicy
 	intents     []state.AccessIntent
 	revocations []state.AccessRevocation
+	guards      map[string]state.AccessGuard // of the sync's account and tunnel, by hostname
 }
 
 func (s *ingressSync) accessRecords(ctx context.Context) (accessRecords, error) {
@@ -180,7 +186,14 @@ func (s *ingressSync) accessRecords(ctx context.Context) (accessRecords, error) 
 	if r.intents, err = s.c.Store.AccessIntents(ctx, ""); err != nil {
 		return r, err
 	}
-	r.revocations, err = s.c.Store.AccessRevocations(ctx)
+	if r.revocations, err = s.c.Store.AccessRevocations(ctx); err != nil {
+		return r, err
+	}
+	guards, err := s.c.Store.AccessGuards(ctx, s.st.AccountID, s.st.TunnelID)
+	r.guards = map[string]state.AccessGuard{}
+	for _, g := range guards {
+		r.guards[g.Hostname] = g
+	}
 	return r, err
 }
 
@@ -212,7 +225,8 @@ func (s *ingressSync) accessMoved(ctx context.Context, r accessRecords) (string,
 // A hostname is dropped when it is not wanted and removable lets the pass remove its route. Everything else the
 // environment records stays: a policy is cleaned up only when no want, no retained application and no retained
 // protected intent names it. The inventory is read from the sync's account, the stored one in removals, and afresh in
-// every pass; a pass with no protected want, nothing to clean up and no revocation owed makes no Access request.
+// every pass; a pass with no protected want, nothing to clean up and no revocation owed makes no Access request. A
+// remembered guard is no reason for one, because the tunnel's rules show whether it is still there.
 //
 // The removal of one app publishes nothing, so it leaves the revocations owed to other applications recorded: Cloudflare
 // refusing one of them must not keep an app, or an environment being destroyed app by app, from being removed.
@@ -266,14 +280,14 @@ func (s *ingressSync) planAccess(ctx context.Context, wants []RouteWant, removab
 	}
 	need = need || len(owed) > 0 || slices.ContainsFunc(records.policies, func(row state.AccessPolicy) bool { return row.AccountID == s.st.AccountID && !refs[row.Name] })
 	if !need {
-		return accessWork{Forget: forget}, nil
+		return accessWork{Forget: forget, Guards: records.guards}, nil
 	}
 	if s.managed.managed && !s.managed.access {
 		return accessWork{}, errManagedAccessAppsPermission
 	}
 	p := &accessPlanner{s: s, id: s.c.id(), replace: replace, session: accessSession(s.access),
 		policyRows: map[string]state.AccessPolicy{}, appRows: map[string]state.AccessApplication{}}
-	p.work.Forget = forget
+	p.work.Forget, p.work.Guards = forget, records.guards
 	subject := cloudflare.AccessSubject{Owner: p.id, Hostnames: sortedKeys(wanted)}
 	for _, row := range records.policies {
 		if row.AccountID == s.st.AccountID {
@@ -992,6 +1006,9 @@ func (w accessWork) notes() []string {
 	if len(w.Gone) > 0 {
 		out = append(out, "an Access application with sessions still to revoke is no longer in Cloudflare; Kedgr forgets the revocation")
 	}
+	for _, host := range w.PublicGuards {
+		out = append(out, host+" becomes public; Kedgr removes the Access guard it left on the route")
+	}
 	return out
 }
 
@@ -1020,13 +1037,13 @@ type accessDigestApp struct {
 }
 
 // digest fingerprints what the decisions and notes rest on but do not show: each policy's desired members and live
-// content, the live application of each hostname with its policies, the applications whose users log in again, and the
-// revocations an earlier run still owed. Two
-// live policies with members of the same number, or two applications under one hostname, read the same in a preview and
-// differ here, so a held approval refuses them. It is empty when the work has no Access step. Member values and IDs only
-// enter the hash.
+// content, the live application of each hostname with its policies, the applications whose users log in again, the
+// revocations an earlier run still owed, and the public hostnames that lose a remembered guard. Two live policies with
+// members of the same number, or two applications under one hostname, read the same in a preview and differ here, so a
+// held approval refuses them. It is empty when the work has no Access step and removes no remembered guard. Member values
+// and IDs only enter the hash.
 func (w accessWork) digest() string {
-	if len(w.Policies) == 0 && len(w.Apps) == 0 && len(w.Revoke) == 0 && len(w.Retry) == 0 && len(w.Gone) == 0 && !w.CreateProvider {
+	if len(w.Policies) == 0 && len(w.Apps) == 0 && len(w.Revoke) == 0 && len(w.Retry) == 0 && len(w.Gone) == 0 && len(w.PublicGuards) == 0 && !w.CreateProvider {
 		return ""
 	}
 	sorted := func(values []string) []string {
@@ -1055,7 +1072,8 @@ func (w accessWork) digest() string {
 		Revoke         []string             `json:"revoke"`
 		Retry          []string             `json:"retry,omitempty"`
 		Gone           []string             `json:"gone,omitempty"`
-	}{ProviderID: w.ProviderID, CreateProvider: w.CreateProvider, Policies: []accessDigestPolicy{}, Apps: []accessDigestApp{}, Revoke: []string{}}
+		PublicGuards   []string             `json:"public_guards,omitempty"`
+	}{ProviderID: w.ProviderID, CreateProvider: w.CreateProvider, Policies: []accessDigestPolicy{}, Apps: []accessDigestApp{}, Revoke: []string{}, PublicGuards: w.PublicGuards}
 	for _, p := range w.Policies {
 		d := accessDigestPolicy{Name: p.Name, Action: p.Action, Desired: members(p.Desired.Include)}
 		if p.Live != nil {
@@ -1157,17 +1175,79 @@ func sameAccessMembers(a, b []cloudflare.AccessRule) bool {
 	return !removedAccessMembers(a, b) && !removedAccessMembers(b, a)
 }
 
-// ownGuard reports whether guard is Kedgr's to replace or remove: its team is the recorded team and it requires exactly the
-// recorded audience of the hostname's application, or the work's team and exactly the audience of the application found
-// for it. Any other guard, one that also requires another audience included, is foreign. A nil guard is nobody's.
-func (w accessWork) ownGuard(guard *cloudflare.AccessGuard, step accessAppStep) bool {
+// requiresExactly reports whether guard requires a token of exactly team and exactly the one audience aud.
+func requiresExactly(guard *cloudflare.AccessGuard, team, aud string) bool {
+	return guard != nil && guard.Required && guard.TeamName == team && slices.Equal(guard.AudTag, []string{aud})
+}
+
+// ownGuard reports whether guard, on the rule of host, is Kedgr's to replace or remove: its team is the recorded team and
+// it requires exactly the recorded audience of the hostname's application, or the work's team and exactly the audience of
+// the application found for it, or exactly the pair Kedgr remembers for the hostname on this tunnel, which outlives the
+// application. Any other guard, one that also requires another audience included, is foreign. A nil guard is nobody's.
+func (w accessWork) ownGuard(host string, guard *cloudflare.AccessGuard, step accessAppStep) bool {
 	if guard == nil {
 		return false
 	}
 	if step.Previous != nil && guard.TeamName == step.Previous.TeamName && slices.Equal(guard.AudTag, []string{step.Previous.Audience}) {
 		return true
 	}
-	return step.Live != nil && guard.TeamName == w.TeamName && slices.Equal(guard.AudTag, []string{step.Live.AUD})
+	if step.Live != nil && guard.TeamName == w.TeamName && slices.Equal(guard.AudTag, []string{step.Live.AUD}) {
+		return true
+	}
+	left, ok := w.Guards[host]
+	return ok && requiresExactly(guard, left.TeamName, left.Audience)
+}
+
+// leftGuards returns the public wants without an application step whose rule in rules has a guard Kedgr left on it, in
+// hostname order. An application step already says what happens to the guard of its hostname.
+func (w accessWork) leftGuards(wants []RouteWant, rules []cloudflare.Rule) []string {
+	var out []string
+	for _, want := range sortedWants(wants) {
+		if _, ok := w.app(want.Hostname); ok || want.Access != "" {
+			continue
+		}
+		if slices.ContainsFunc(rulesFor(rules, want.Hostname), func(r cloudflare.Rule) bool { return w.guardWrite(want, r) }) {
+			out = append(out, want.Hostname)
+		}
+	}
+	return out
+}
+
+// preserveAccessGuards remembers, for every application Kedgr created or took over, the guard the tunnel's rule still
+// requires for it. It runs before the pass replaces or forgets the application's row, the only other place that says the
+// guard is Kedgr's. A guard is stored only when the rule the plan read requires exactly the row's team and audience, so a
+// later match can only be a guard Kedgr wrote; that of an adopted application is its operator's and is never stored. In
+// every other case what is remembered stays as it was.
+func (s *ingressSync) preserveAccessGuards(ctx context.Context) error {
+	rows, err := s.c.Store.AccessApplications(ctx, "")
+	if err != nil {
+		return errIngressState
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	st, err := s.c.Store.Ingress(ctx)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return errIngressState
+	}
+	if err != nil || st.TunnelID == "" || st.AccountID != s.st.AccountID || st.TunnelID != s.st.TunnelID {
+		return nil
+	}
+	for _, row := range rows {
+		if !row.Created || row.AccountID != st.AccountID {
+			continue
+		}
+		if !slices.ContainsFunc(rulesFor(s.base.Ingress, row.Hostname), func(r cloudflare.Rule) bool {
+			guard, err := r.AccessGuard()
+			return err == nil && requiresExactly(guard, row.TeamName, row.Audience)
+		}) {
+			continue
+		}
+		if err := s.c.Store.SetAccessGuard(ctx, s.opID, state.AccessGuard{AccountID: st.AccountID, TunnelID: st.TunnelID, Hostname: row.Hostname, TeamName: row.TeamName, Audience: row.Audience}); err != nil {
+			return errIngressState
+		}
+	}
+	return nil
 }
 
 // foreignGuard reports whether one of rules, the existing rules of a protected want's hostname, carries an Access guard
@@ -1176,7 +1256,7 @@ func (w accessWork) foreignGuard(want RouteWant, rules []cloudflare.Rule) bool {
 	step, _ := w.app(want.Hostname)
 	for _, r := range rules {
 		guard, err := r.AccessGuard()
-		if err != nil || (guard != nil && !w.ownGuard(guard, step)) {
+		if err != nil || (guard != nil && !w.ownGuard(want.Hostname, guard, step)) {
 			return true
 		}
 	}
@@ -1405,13 +1485,13 @@ func (s *ingressSync) revoke(ctx context.Context, revocations []accessRevocation
 }
 
 // guardedConfig is cfg with the connector guard of every Access decision in place: a protected hostname's rule requires
-// its application's audience, and a public hostname's rule loses a guard that required its recorded application's
-// audience. A dropped hostname's released rule keeps its guard. Other rules and fields are unchanged.
+// its application's audience, and a public hostname's rule loses a guard that is Kedgr's. A dropped hostname's released
+// rule keeps its guard. Other rules and fields are unchanged.
 func (w accessWork) guardedConfig(cfg cloudflare.TunnelConfig) (cloudflare.TunnelConfig, error) {
 	out := cloudflare.TunnelConfig{Ingress: slices.Clone(cfg.Ingress), Extra: cfg.Extra}
 	for i, r := range out.Ingress {
 		step, ok := w.app(r.Hostname)
-		if r.Hostname == "" || r.Path != "" || !ok || step.Dropped {
+		if r.Hostname == "" || r.Path != "" || step.Dropped || !ok && !slices.Contains(w.PublicGuards, r.Hostname) {
 			continue
 		}
 		var guard *cloudflare.AccessGuard
@@ -1420,7 +1500,7 @@ func (w accessWork) guardedConfig(cfg cloudflare.TunnelConfig) (cloudflare.Tunne
 				return cfg, errAccessUpdate
 			}
 			guard = &cloudflare.AccessGuard{Required: true, TeamName: w.TeamName, AudTag: []string{step.Live.AUD}}
-		} else if current, err := r.AccessGuard(); err != nil || !w.ownGuard(current, step) {
+		} else if current, err := r.AccessGuard(); err != nil || !w.ownGuard(r.Hostname, current, step) {
 			continue
 		}
 		guarded, err := r.WithAccessGuard(guard)
