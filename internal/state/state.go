@@ -1808,9 +1808,9 @@ func (s *Store) ForgetAppRetaining(ctx context.Context, opID, app string, keep, 
 	return s.forgetApp(ctx, opID, app, false, keep, clear)
 }
 
-// RenameRetainedServer moves the environment's retained-data rows from server from to server to, the new name of the
-// same machine. A volume that already has a row under to keeps that row as it is and loses the one under from, so the
-// record stays the last one written for it. The agent calls it at start, before it recovers or admits an operation, so
+// RenameRetainedServer moves the environment's retained-data rows from server from to server to. The caller decides that
+// both name one machine. A volume that already has a row under to keeps that row as it is and loses the one under from,
+// so it still has a record. The agent calls it at start, before it recovers or admits an operation, so
 // it asks for no operation lock: one that an interrupted operation left must not stop it. Running it again changes
 // nothing.
 func (s *Store) RenameRetainedServer(ctx context.Context, from, to string) error {

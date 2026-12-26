@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -28,6 +29,13 @@ type Shared struct {
 	Log        *slog.Logger
 	// Hostname, if set, reads the machine's hostname in place of os.Hostname. Tests use it.
 	Hostname func() (string, error)
+}
+
+func (sh Shared) hostname() (string, error) {
+	if sh.Hostname != nil {
+		return sh.Hostname()
+	}
+	return os.Hostname()
 }
 
 // Runtime is one hosted environment while the agent runs: its state, controller, reports, monitor, scheduler, backups and

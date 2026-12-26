@@ -52,14 +52,6 @@ type Host struct {
 // Open opens the environments of a validated file and wires what they share. Only stores with verified ownership and
 // readable claims supply peer evidence. Nothing runs and nothing is served yet.
 func Open(sh Shared, f File) (*Host, error) {
-	readHostname := os.Hostname
-	if sh.Hostname != nil {
-		readHostname = sh.Hostname
-	}
-	hostname, err := readHostname()
-	if err != nil {
-		return nil, startupError{public: "cannot read server hostname", cause: err}
-	}
 	cluster, err := OpenCluster(sh, f)
 	if err != nil {
 		return nil, err
@@ -76,6 +68,12 @@ func Open(sh Shared, f File) (*Host, error) {
 		trivyDir:     trivyDataDir(f.Cluster.StateDir),
 	}
 	ctx := context.Background()
+	hostname, err := sh.hostname()
+	if err != nil {
+		// OpenCluster refused an agent that needs the hostname as its name. A named one leaves kept volumes' records alone.
+		hostname = ""
+		logctx.From(ctx, sh.Log).WarnContext(ctx, "cannot read server hostname: volumes kept under it are not renamed")
+	}
 	seen := map[state.Claim]scope.ID{}
 	configs := f.Configs()
 	for _, c := range configs {

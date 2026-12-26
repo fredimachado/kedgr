@@ -576,8 +576,10 @@ func (c *Controller) retainedComposeStays(ctx context.Context, pc placementView,
 // RenameHostnameData records the volumes kept from removed apps under hostname, the machine's own, as kept on the agent's
 // server. An agent whose configuration names no server goes by the hostname, which a manifest cannot name when it breaks
 // the server-name grammar, such as Desktop-1. Once the server is named, those records would refuse the app's next deploy
-// and the volumes' removal for good. A hostname that is a valid server name is left alone, because it can be another
-// server's name, and so is every other recorded name: that machine may still hold the volume.
+// and the volumes' removal. A hostname that is a valid server name is left alone, because it can be another server's
+// name, and so is every other recorded name: that machine may still hold the volume. The name is all it compares, so
+// state moved here from another machine with the same hostname is renamed too. An empty hostname, one that could not be
+// read, renames nothing.
 func (c *Controller) RenameHostnameData(ctx context.Context, hostname string) error {
 	if c.Store == nil || c.hosts() == nil {
 		return nil

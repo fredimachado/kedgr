@@ -1,5 +1,5 @@
 #!/bin/bash
-# Upgrade an installed unit and recover when its listen address appears late.
+# Upgrade an installed unit, recover when its listen address appears late, and name a server that went by its hostname.
 set -uo pipefail
 . "$(dirname "$0")/../lib.sh"
 export FS_HOME="$RUN/setup-late-home" FS_DOCKER_HOST="unix://$SOCK" DOCKER_CONFIG="$E2E_ROOT/docker-config"
@@ -86,4 +86,46 @@ remote ip address add "$late/32" dev lo || die "could not assign late address"
 remote timeout 120s sh -c 'while ! /usr/local/bin/kedgr agent setup-probe health --listen "$1:7710" --timeout 3s >/dev/null 2>&1; do :; done' sh "$late" || die "agent did not recover"
 remote systemctl is-active --quiet kedgr || die "agent is not active"
 pass "agent recovers after the address appears without intervention"
+
+# A server set up without servers in the manifest goes by its hostname. When no manifest can hold that name, setup with a
+# servers key renames it (#490). The agent goes back to its first address, which the manifest gives for the server.
+node_name() { remote docker node inspect self --format '{{index .Spec.Labels "kedgr.server"}}'; }
+label_step() { jq -er '[.steps[] | select(.step == "label")] | select(length == 1) | .[0] | "\(.status) \(.detail)"' "$private/$1.json"; }
+remote systemctl stop kedgr || die "could not stop the agent before the hostname change"
+remote ip address del "$late/32" dev lo || die "could not remove the late address"
+# sudo looks its own host up, so the name must resolve.
+remote sh -ec 'cat /root/agent-original.json > /etc/kedgr/agent.json; printf "127.0.1.1 Desktop-1\n" >> /etc/hosts; hostname Desktop-1' || die "could not change the hostname"
+[ "$(remote hostname)" = Desktop-1 ] || die "the fixture kept its hostname"
+remote systemctl start kedgr || die "could not start the agent under its new hostname"
+# The agent labels its node before it answers.
+remote timeout 120s sh -c 'while ! /usr/local/bin/kedgr agent setup-probe health --listen "$1:7710" --timeout 3s >/dev/null 2>&1; do :; done' sh "$ip" || die "agent did not answer under its new hostname"
+name=$(node_name) || die "could not read the node's label"
+[ "$name" = Desktop-1 ] || die "the unnamed agent labelled its node '$name', want Desktop-1"
+mkdir "$private/named" || die "could not create the manifest folder"
+cat >"$private/named/kedgr.yml" <<YML || die "could not write the manifest"
+project: $PROJECT
+servers:
+  desktop-1:
+    ssh: ops@$server
+    address: $ip
+apps:
+  web:
+    kind: image
+    image: $REG/e2e/web
+    roles:
+      main: {}
+YML
+setup=("$BIN" setup --manifest-dir "$private/named" --config "$private/cli.json" --no-install-docker --binary "$BIN" --json -e "$ENVN")
+for run in "named changed" "named-again ok"; do
+  read -r report status <<<"$run"
+  run_setup "$report" || die "setup $report failed: $(jq -c '[.steps[] | select(.status == "failed")]' "$private/$report.json" 2>&1)"
+  step=$(label_step "$report") || die "setup $report reported no label step"
+  [ "$step" = "$status kedgr.server=desktop-1" ] || die "setup $report label step '$step', want '$status kedgr.server=desktop-1'"
+  name=$(node_name) || die "could not read the node's label after setup $report"
+  [ "$name" = desktop-1 ] || die "the node is labelled '$name' after setup $report, want desktop-1"
+  config=$(remote cat /etc/kedgr/agent.json) || die "could not read agent.json after setup $report"
+  name=$(jq -r '.server // "none"' <<<"$config") || die "could not parse agent.json after setup $report"
+  [ "$name" = desktop-1 ] || die "agent.json names the server '$name' after setup $report, want desktop-1"
+done
+pass "setup names a server that went by the hostname Desktop-1, once"
 finish

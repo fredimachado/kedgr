@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -159,6 +160,32 @@ func TestOpenRenamesVolumesKeptUnderTheHostname(t *testing.T) {
 		if gotA != "desktop-1" || gotB != "desktop-1" {
 			t.Fatalf("%s start: volumes kept on %q and %q, want desktop-1", start, gotA, gotB)
 		}
+	}
+}
+
+// Only an agent without a server name needs the machine's hostname: a named one starts without it and leaves the kept
+// volumes' records as they are.
+func TestOnlyAnUnnamedAgentNeedsTheHostname(t *testing.T) {
+	id := scope.ID{Project: "one", Environment: "prod"}
+	sh, f := keptVolumeFile(t, id)
+	sh.Hostname = func() (string, error) { return "", errors.New("no hostname") }
+	h, err := Open(sh, f)
+	if err != nil {
+		t.Fatalf("named agent: %v", err)
+	}
+	failed, kept := h.failed[id], keptServers(t, h, id)
+	h.Close()
+	if failed != "" || kept != "Desktop-1" {
+		t.Fatalf("named agent: environment failure %q, volume kept on %q; want none and Desktop-1", failed, kept)
+	}
+
+	f.Server = ""
+	h, err = Open(sh, f)
+	if h != nil {
+		h.Close()
+	}
+	if err == nil || !strings.HasPrefix(err.Error(), "cannot read server hostname") {
+		t.Fatalf("unnamed agent: %v, want the hostname failure", err)
 	}
 }
 

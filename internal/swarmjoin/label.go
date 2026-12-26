@@ -90,9 +90,9 @@ func FormatLabels(server string, labels map[string]string) []string {
 }
 
 // LabelNode ensures the target Swarm node carries kedgr.server=<Server> and every entry of Labels.
-// It never changes an existing kedgr.server label that names another server, returning the cross-environment refusal
-// instead. A label that is not a valid server name is replaced: an agent without a server name wrote its hostname there,
-// and no manifest can use it.
+// It never changes the node's kedgr.server label when that is another valid server name, returning the cross-environment
+// refusal instead. Any other value is replaced, such as the hostname of an agent without a server name, because no
+// manifest can use it. It reads only this node, not whether another one carries the requested name.
 func (c *Client) LabelNode(ctx context.Context, req LabelRequest) (LabelResult, error) {
 	if err := req.Validate(); err != nil {
 		return LabelResult{}, err
