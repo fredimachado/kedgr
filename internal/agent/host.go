@@ -52,6 +52,14 @@ type Host struct {
 // Open opens the environments of a validated file and wires what they share. Only stores with verified ownership and
 // readable claims supply peer evidence. Nothing runs and nothing is served yet.
 func Open(sh Shared, f File) (*Host, error) {
+	readHostname := os.Hostname
+	if sh.Hostname != nil {
+		readHostname = sh.Hostname
+	}
+	hostname, err := readHostname()
+	if err != nil {
+		return nil, startupError{public: "cannot read server hostname", cause: err}
+	}
 	cluster, err := OpenCluster(sh, f)
 	if err != nil {
 		return nil, err
@@ -139,6 +147,10 @@ func Open(sh Shared, f File) (*Host, error) {
 		}
 		if r.exporter != nil {
 			r.exporter.Keep = r.keep
+		}
+		if err := r.deployment.RenameHostnameData(ctx, hostname); err != nil {
+			h.fail(ctx, r.Config, r.deployment.Store, StartupKeptVolumes, err)
+			continue
 		}
 		if r.Config.Network == "" {
 			continue

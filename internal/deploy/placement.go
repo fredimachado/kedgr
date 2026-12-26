@@ -573,6 +573,22 @@ func (c *Controller) retainedComposeStays(ctx context.Context, pc placementView,
 	return nil
 }
 
+// RenameHostnameData records the volumes kept from removed apps under hostname, the machine's own, as kept on the agent's
+// server. An agent whose configuration names no server goes by the hostname, which a manifest cannot name when it breaks
+// the server-name grammar, such as Desktop-1. Once the server is named, those records would refuse the app's next deploy
+// and the volumes' removal for good. A hostname that is a valid server name is left alone, because it can be another
+// server's name, and so is every other recorded name: that machine may still hold the volume.
+func (c *Controller) RenameHostnameData(ctx context.Context, hostname string) error {
+	if c.Store == nil || c.hosts() == nil {
+		return nil
+	}
+	server := c.hosts().AgentServer()
+	if hostname == "" || manifest.ValidServerName(hostname) || !manifest.ValidServerName(server) {
+		return nil
+	}
+	return c.Store.RenameRetainedServer(ctx, hostname, server)
+}
+
 // accountedRetainedData returns the exact retained_data entries checked by the deploy's data-move rules for app in m:
 // each exact (Docker volume, server) mounted by an image release, or the (Compose project, server) of a Compose release.
 // An image release that mounts no volumes returns nil so Finish preserves any prior retained_data.

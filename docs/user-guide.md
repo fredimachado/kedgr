@@ -5593,7 +5593,7 @@ The agent reads one JSON file, `/etc/kedgr/agent.json`, which `kedgr setup` writ
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `server` | no | Name of the agent's server (lowercase letters, digits, `-` and `_`, matching a `servers` key). `kedgr setup` writes it when targeting a manifest server and never changes it once set (`the agent's server is named <old>; setup does not rename it`). Without it, the agent uses the host's hostname. At start the agent sets its Swarm node's `kedgr.server` label to this name. |
+| `server` | no | Name of the agent's server (lowercase letters, digits, `-` and `_`, matching a `servers` key). `kedgr setup` writes it when targeting a manifest server and never changes it once set (`the agent's server is named <old>; setup does not rename it`). Without it, the agent uses the host's hostname. At start the agent sets its Swarm node's `kedgr.server` label to this name. If the hostname is not a valid server name, such as `Desktop-1`, the agent also records volumes kept from removed apps under that hostname as kept on this server. |
 | `listen` | yes | `address:port`. The address must be a loopback, private or VPN (`100.64.0.0/10`) IP, never `0.0.0.0`. |
 | `docker_socket` | no | Path to the Docker socket. Default `/var/run/docker.sock`. |
 | `approval_ttl` | no | How long a held request waits, a Go duration of at least `1m`. Default `15m`. |

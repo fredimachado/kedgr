@@ -182,3 +182,41 @@ func TestForgetAppRetainingWritesAndClearsRetainedData(t *testing.T) {
 		t.Fatalf("RetainedData('') after ForgetApp = %+v, err=%v, want empty", all, err)
 	}
 }
+
+// A volume recorded under both names keeps the row of the new name, whole, and no volume loses its record.
+func TestRenameRetainedServer(t *testing.T) {
+	s, _, _ := testStoreEnv(t, "test")
+	ctx := t.Context()
+	insert := func(env string, r RetainedData) {
+		t.Helper()
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO retained_data(environment,volume,server,kind,app,project,external) VALUES(?,?,?,?,?,?,?)`, env, r.Volume, r.Server, r.Kind, r.App, r.Project, boolInt(r.External)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("test", RetainedData{App: "db", Volume: "both", Server: "desktop-1", Kind: "compose", Project: "shop-test-db", External: true})
+	insert("test", RetainedData{App: "old", Volume: "both", Server: "Desktop-1", Kind: "image"})
+	insert("test", RetainedData{App: "db", Volume: "one", Server: "Desktop-1", Kind: "compose", Project: "shop-test-db", External: true})
+	insert("test", RetainedData{App: "web", Volume: "one", Server: "Laptop-2", Kind: "image"})
+	insert("other", RetainedData{App: "web", Volume: "one", Server: "Desktop-1", Kind: "image"})
+	want := []RetainedData{
+		{App: "db", Volume: "both", Server: "desktop-1", Kind: "compose", Project: "shop-test-db", External: true},
+		{App: "db", Volume: "one", Server: "desktop-1", Kind: "compose", Project: "shop-test-db", External: true},
+		{App: "web", Volume: "one", Server: "Laptop-2", Kind: "image"},
+	}
+	// An interrupted operation still holds the lock when the agent starts.
+	if _, _, err := s.Admit(ctx, Admission{RequestID: "interrupted", ActorID: "admin", Kind: "deploy", App: "web", PublicRequest: []byte(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	for _, start := range []string{"first", "second"} {
+		if err := s.RenameRetainedServer(ctx, "Desktop-1", "desktop-1"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := s.RetainedData(ctx, ""); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s rename: %+v, %v; want %+v", start, got, err, want)
+		}
+	}
+	var others int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM retained_data WHERE environment='other' AND server='Desktop-1'`).Scan(&others); err != nil || others != 1 {
+		t.Fatalf("another environment's rows under the old name = %d, %v; want 1", others, err)
+	}
+}

@@ -26,6 +26,8 @@ type Shared struct {
 	Collector  *metrics.Collector
 	Collectors map[string]*metrics.Collector
 	Log        *slog.Logger
+	// Hostname, if set, reads the machine's hostname in place of os.Hostname. Tests use it.
+	Hostname func() (string, error)
 }
 
 // Runtime is one hosted environment while the agent runs: its state, controller, reports, monitor, scheduler, backups and

@@ -1808,6 +1808,29 @@ func (s *Store) ForgetAppRetaining(ctx context.Context, opID, app string, keep, 
 	return s.forgetApp(ctx, opID, app, false, keep, clear)
 }
 
+// RenameRetainedServer moves the environment's retained-data rows from server from to server to, the new name of the
+// same machine. A volume that already has a row under to keeps that row as it is and loses the one under from, so the
+// record stays the last one written for it. The agent calls it at start, before it recovers or admits an operation, so
+// it asks for no operation lock: one that an interrupted operation left must not stop it. Running it again changes
+// nothing.
+func (s *Store) RenameRetainedServer(ctx context.Context, from, to string) error {
+	if from == "" || to == "" || from == to {
+		return errors.New("invalid retained data")
+	}
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `DELETE FROM retained_data WHERE environment=? AND server=? AND volume IN (SELECT volume FROM retained_data WHERE environment=? AND server=?)`, s.env, from, s.env, to); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE retained_data SET server=? WHERE environment=? AND server=?`, to, s.env, from); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func validRetainedKeep(r RetainedData, app string) bool {
 	if (r.App != "" && r.App != app) || r.Volume == "" || r.Server == "" {
 		return false
