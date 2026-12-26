@@ -56,6 +56,12 @@ expect_not_contains "the user is gone with the key" "$spec" '"User"'
 # 7. The plan of an adoption lists what the first deploy drops from a service another tool made.
 # It carries no Kedgr label, so the fixture does not remove it: the scenario removes it before it starts and when it ends.
 legacy="$PROJECT-legacy"
+# legacy_spec: the service's spec with its environment variables by name only, because a failed assertion prints it.
+legacy_spec() {
+  local spec
+  spec=$(service_spec "$legacy") || return 1
+  jq -ce '(.TaskTemplate.ContainerSpec.Env // empty) |= map(split("=")[0])' <<<"$spec"
+}
 d service rm "$legacy" >/dev/null 2>&1
 trap 'd service rm "$legacy" >/dev/null 2>&1' EXIT
 out=$(d service create --detach --name "$legacy" --network "$NETWORK" --user 0:0 --hostname handmade \
@@ -67,7 +73,7 @@ for _ in $(seq 1 60); do
   [ "$(d ps -q --filter label=com.docker.swarm.service.name="$legacy" --filter health=healthy | wc -l)" -ge 1 ] && break
   sleep 1
 done
-lspec=$(service_spec "$legacy") || die "service_spec failed"
+lspec=$(legacy_spec) || die "service_spec failed"
 expect_contains "the hand-made service keeps its tag with its digest" "$lspec" ":v1@$WEB_V1_DIGEST"
 {
   base_manifest
@@ -107,18 +113,43 @@ legacy_tasks() {
   out=$(d inspect --type task --format '{{.ID}} {{.Slot}} {{.Status.ContainerStatus.ContainerID}} {{.Status.State}}' "${task_ids[@]}") || return 1
   awk '$4 == "running" { print $1, $2, $3 }' <<<"$out"
 }
-# legacy_template: what a scale must not change in the adopted service.
+# legacy_template: what a scale must not change in the adopted service, as Docker's API returns it. It holds an environment
+# value: never print it.
 legacy_template() {
-  local spec
-  spec=$(service_spec "$legacy") || return 1
-  jq -ceS '{TaskTemplate, UpdateConfig}' <<<"$spec"
+  local service
+  service=$(curl --noproxy '*' --unix-socket "$SOCK" --fail --silent --show-error --max-time 30 "http://localhost/services/$legacy") || return 1
+  jq -ceS '.Spec | select(.TaskTemplate.ContainerSpec.Image | type == "string") | {TaskTemplate, UpdateConfig}' <<<"$service"
+}
+# expect_same_template LABEL BEFORE AFTER: on a difference it names the settings that differ, without their values.
+expect_same_template() {
+  local names
+  if [ "$2" = "$3" ]; then
+    pass "$1"
+    return
+  fi
+  names=$(jq -rs 'def settings: [paths(scalars, (arrays, objects | select(length == 0))) as $p | {key: ($p | map(tostring) | join(".")), value: getpath($p)}] | from_entries;
+    (.[0] | settings) as $a | (.[1] | settings) as $b | [($a + $b | keys[]) | select($a[.] != $b[.])] | join(" ")' <<<"$2"$'\n'"$3" 2>/dev/null) ||
+    names="(cannot name them)"
+  fail "$1" "these settings differ: $names"
+}
+# expect_tasks_in LABEL TASKS LISTING: each line of TASKS, and at least one, is a line of LISTING.
+expect_tasks_in() {
+  local line
+  while IFS= read -r line; do
+    if [ -z "$line" ] || ! grep -Fxq -- "$line" <<<"$3"; then
+      fail "$1" "'$line' is not a listed task"
+      detail_block "$3"
+      return
+    fi
+  done <<<"$2"
+  pass "$1"
 }
 
 # 8. The adoption changes nothing, and a scale changes only the replica count. The first deploy drops what the plan listed,
 # and keeps the service healthy.
 out=$(adm deploy legacy --adopt --version "$WEB_V1_DIGEST" --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "adopt the service" 0 "$code" "$out"
-lspec=$(service_spec "$legacy")
+lspec=$(legacy_spec) || die "service_spec failed after the adoption"
 expect_contains "adoption leaves the user in place" "$lspec" '"User":"0:0"'
 out=$(adm wait legacy --timeout 30s 2>&1); code=$?
 expect_code "wait finds the adopted replica by its tag and digest" 0 "$code" "$out"
@@ -130,21 +161,21 @@ original=$(legacy_tasks) || die "cannot list the adopted service's tasks"
 template=$(legacy_template) || die "cannot read the adopted service's task template"
 out=$(adm scale legacy --replicas 2 2>&1); code=$?
 expect_code "the first scale of the adopted service" 0 "$code" "$out"
-tasks=$(legacy_tasks) || die "cannot list the adopted service's tasks after its first scale"
-expect_eq "two tasks run after the first scale" 2 "$(wc -l <<<"$tasks")"
-expect_contains "the first scale keeps the running container" "$tasks" "$original"
+two=$(legacy_tasks) || die "cannot list the adopted service's tasks after its first scale"
+expect_eq "two tasks run after the first scale" 2 "$(wc -l <<<"$two")"
+expect_tasks_in "the first scale keeps the running container" "$original" "$two"
 scaled=$(legacy_template) || die "cannot read the adopted service's task template after its first scale"
-expect_eq "the first scale leaves the task template and the update settings" "$template" "$scaled"
+expect_same_template "the first scale leaves the task template and the update settings" "$template" "$scaled"
 out=$(adm scale legacy --replicas 3 2>&1); code=$?
 expect_code "a second scale of the adopted service" 0 "$code" "$out"
-tasks=$(legacy_tasks) || die "cannot list the adopted service's tasks after its second scale"
-expect_eq "three tasks run after the second scale" 3 "$(wc -l <<<"$tasks")"
-expect_contains "the second scale keeps the running container" "$tasks" "$original"
+three=$(legacy_tasks) || die "cannot list the adopted service's tasks after its second scale"
+expect_eq "three tasks run after the second scale" 3 "$(wc -l <<<"$three")"
+expect_tasks_in "the second scale keeps both running containers" "$two" "$three"
 out=$(adm scale legacy --replicas 1 2>&1); code=$?
 expect_code "scale the adopted service down" 0 "$code" "$out"
-tasks=$(legacy_tasks) || die "cannot list the adopted service's tasks after scaling down"
-[[ $tasks =~ ^[^[:space:]]+\ [0-9]+\ [0-9a-f]{64}$ ]]; code=$?
-expect_code "one task runs after scaling down" 0 "$code" "$tasks"
+one=$(legacy_tasks) || die "cannot list the adopted service's tasks after scaling down"
+expect_eq "one task runs after scaling down" 1 "$(wc -l <<<"$one")"
+expect_tasks_in "scaling down keeps one of the three running containers" "$one" "$three"
 out=$(adm wait legacy --timeout 30s 2>&1); code=$?
 expect_code "wait finds the scaled replica" 0 "$code" "$out"
 out=$(adm exec legacy -- true 2>&1); code=$?
@@ -152,7 +183,7 @@ expect_code "exec runs in the scaled replica" 0 "$code" "$out"
 
 out=$(adm deploy legacy --version v2 --manifest-dir "$MAN" 2>&1); code=$?
 expect_code "the first deploy of the adopted service" 0 "$code" "$out"
-lspec=$(service_spec "$legacy")
+lspec=$(legacy_spec) || die "service_spec failed after the first deploy"
 expect_contains "the first deploy runs the v2 digest" "$lspec" "$WEB_V2_DIGEST"
 expect_not_contains "the first deploy drops the user" "$lspec" '"User"'
 expect_not_contains "the first deploy drops the hostname" "$lspec" '"Hostname"'

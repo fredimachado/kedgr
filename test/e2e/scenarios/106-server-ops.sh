@@ -257,7 +257,8 @@ printf '%s\n' "$out" >"$LOG/server-ops-adopted-scale.out"
 expect_code "scale the adopted app on api1" 0 "$code" "$out"
 containers=$(adopted_containers) || die "cannot list the adopted service's containers on api1 after the scale"
 expect_eq "two healthy containers run on api1 after the scale" 2 "$(wc -l <<<"$containers")"
-expect_contains "the scale keeps the running container on api1" "$containers" "$original"
+grep -Fxq -- "$original" <<<"$containers"; code=$?
+expect_code "the scale keeps the running container on api1" 0 "$code" "before: $original after: $containers"
 spec=$(complete_listing inside "$s1" docker service inspect --format '{{json .Spec}}' "$adopted_service") ||
   die "cannot inspect the adopted service after the scale"
 expect_eq "the scale adds no Kedgr label to the containers" 0 \
@@ -275,6 +276,9 @@ out=$(cli wait adopted --timeout 30s </dev/null 2>&1); code=$?
 expect_code "wait finds both adopted replicas" 0 "$code" "$out"
 out=$(cli scale adopted --replicas 1 </dev/null 2>&1); code=$?
 expect_code "scale the adopted app back to one replica" 0 "$code" "$out"
+survivor=$(adopted_containers) || die "cannot list the adopted service's containers on api1 after scaling down"
+[[ $survivor =~ ^[0-9a-f]{64}$ ]] && grep -Fxq -- "$survivor" <<<"$containers"; code=$?
+expect_code "scaling down keeps one of the two running containers" 0 "$code" "before: $containers after: $survivor"
 
 # The first deploy checks the prior version's health, whose task runs on api1 and has no label yet.
 out=$(cli deploy adopted --version "$WEB_V1_DIGEST" --manifest-dir "$mdir" </dev/null 2>&1); code=$?
